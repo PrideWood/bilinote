@@ -573,7 +573,10 @@ async function processLocalVideoJob(
     let processingDetail: string | undefined;
 
     if (input.file && originalTranscript.length === 0) {
-      videoHash = buildProcessingCacheKey(await hashFile(input.file.path), input);
+      videoHash = await buildProcessingCacheKey(await hashFile(input.file.path), {
+        ...input,
+        whisperModelPath: whisperModelPath || defaultWhisperModelPath
+      });
       const canReuseCache = input.localTranscriptMode === "auto" && !input.subtitleFile;
       const cached = canReuseCache ? await readProcessedVideoCache(videoHash) : undefined;
       if (cached) {
@@ -644,6 +647,7 @@ async function processLocalVideoJob(
           modelPath: whisperModelPath,
           signal,
           language: input.speechLanguage,
+          speechDetection: input.taskPurpose === "subtitles",
           onProgress: reportProgress,
           onPartial: (segments) => {
             latestOriginalTranscript = segments;
@@ -875,7 +879,7 @@ async function processOnlineVideoJob(
       if (metadata.audioUrl) {
         audioPath = await extractAudioFromUrl(metadata.audioUrl, jobId, metadata.pageUrl ?? input.url, { signal });
       } else if (isDirectVideoUrl(input.url)) {
-        audioPath = await extractAudioFromUrl(input.url, jobId, undefined, { signal });
+        audioPath = await extractAudioFromUrl(input.url, jobId, undefined, { signal, preserveTimeline: true });
       } else {
         audioPath = await downloadAudioFromOnlineVideo(input.url, jobId, { signal });
       }
@@ -890,6 +894,7 @@ async function processOnlineVideoJob(
         modelPath: whisperModelPath,
         signal,
         language: input.speechLanguage,
+        speechDetection: input.taskPurpose === "subtitles",
         onProgress: createWhisperProgressReporter(
           jobId,
           45,
@@ -1129,7 +1134,7 @@ async function executableExists(command: string): Promise<boolean> {
 
 async function commandExists(command: string): Promise<boolean> {
   try {
-    await execFileAsync("which", [command]);
+    await execFileAsync(process.platform === "win32" ? "where" : "which", [command]);
     return true;
   } catch {
     return false;
@@ -1422,7 +1427,7 @@ function normalizeSpeechLanguage(value: string): string {
   return /^[a-z]{2,3}(?:-[a-z]{2})?$/.test(normalized) ? normalized : "auto";
 }
 
-function buildProcessingCacheKey(
+async function buildProcessingCacheKey(
   videoHash: string,
   input: {
     taskPurpose: TaskPurpose;
@@ -1433,22 +1438,59 @@ function buildProcessingCacheKey(
     apiConfig?: ClientApiConfig;
   }
 ) {
+  const modelPath = path.resolve(input.whisperModelPath || defaultWhisperModelPath);
+  const modelFingerprint = await fileCacheFingerprint(modelPath);
+  const vadModelPath = path.resolve(
+    process.env.WHISPER_VAD_MODEL_PATH || path.join(whisperModelsDir, "ggml-silero-v6.2.0.bin")
+  );
+  const vadModelFingerprint =
+    path.basename(vadModelPath) === "ggml-silero-v6.2.0.bin"
+      ? "silero-v6.2.0:2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+      : await fileCacheFingerprint(vadModelPath);
   const settingsHash = createHash("sha256")
     .update(
       JSON.stringify({
-        version: 2,
+        version: 4,
         videoHash,
         purpose: input.taskPurpose,
         language: input.speechLanguage,
-        model: path.basename(input.whisperModelPath || defaultWhisperModelPath),
+        model: modelFingerprint,
         transcriptMode: input.localTranscriptMode,
         notes: input.notes,
         summaryProvider: input.apiConfig?.provider,
-        summaryModel: input.apiConfig?.model
+        summaryModel: input.apiConfig?.model,
+        subtitlePipeline:
+          input.taskPurpose === "subtitles"
+            ? {
+                version: 2,
+                vadModel: vadModelFingerprint,
+                vadThreshold: process.env.WHISPER_VAD_THRESHOLD || "0.4",
+                vadMinSpeechMs: process.env.WHISPER_VAD_MIN_SPEECH_MS || "120",
+                vadMinSilenceMs: process.env.WHISPER_VAD_MIN_SILENCE_MS || "350",
+                vadMaxSpeechSeconds: process.env.WHISPER_VAD_MAX_SPEECH_SECONDS || "30",
+                vadSpeechPadMs: process.env.WHISPER_VAD_SPEECH_PAD_MS || "250",
+                vadSamplesOverlap: process.env.WHISPER_VAD_SAMPLES_OVERLAP || "0.1",
+                vadMergeGapSeconds: process.env.WHISPER_VAD_MERGE_GAP_SECONDS || "0.8",
+                vadMaxWindowSeconds: process.env.WHISPER_VAD_MAX_WINDOW_SECONDS || "30",
+                vadSeparatorSeconds: process.env.WHISPER_VAD_SEPARATOR_SECONDS || "1.5",
+                vadWindowsPerBatch: process.env.WHISPER_VAD_WINDOWS_PER_BATCH || "64",
+                chunkOverlapSeconds: process.env.WHISPER_SUBTITLE_CHUNK_OVERLAP_SECONDS || "1.5",
+                chunkSeconds: process.env.WHISPER_CHUNK_SECONDS || "900"
+              }
+            : undefined
       })
     )
     .digest("hex");
   return `${videoHash}-${settingsHash}`;
+}
+
+async function fileCacheFingerprint(filePath: string): Promise<string> {
+  try {
+    const info = await stat(filePath);
+    return `${filePath}:${info.size}:${Math.round(info.mtimeMs)}`;
+  } catch {
+    return `${filePath}:missing`;
+  }
 }
 
 function createWhisperProgressReporter(

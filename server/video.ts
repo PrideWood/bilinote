@@ -49,7 +49,7 @@ export async function extractAudio(
 
   await execFileAsync(
     "ffmpeg",
-    ["-y", "-i", videoPath, "-vn", "-ac", "1", "-ar", "16000", audioPath],
+    buildAudioExtractionArgs(videoPath, audioPath),
     { signal: options.signal }
   );
 
@@ -88,7 +88,7 @@ export async function extractAudioFromUrl(
   url: string,
   jobId: string,
   referer = "https://www.bilibili.com/",
-  options: { signal?: AbortSignal } = {}
+  options: { signal?: AbortSignal; preserveTimeline?: boolean } = {}
 ): Promise<string> {
   await ensureStorageDirs();
   const audioPath = path.join(audioOutputDir, `${jobId}.wav`);
@@ -102,6 +102,7 @@ export async function extractAudioFromUrl(
       "-i",
       url,
       "-vn",
+      ...(options.preserveTimeline ? ["-af", "aresample=async=1:first_pts=0"] : []),
       "-ac",
       "1",
       "-ar",
@@ -112,6 +113,22 @@ export async function extractAudioFromUrl(
   );
 
   return audioPath;
+}
+
+export function buildAudioExtractionArgs(inputPath: string, outputPath: string): string[] {
+  return [
+    "-y",
+    "-i",
+    inputPath,
+    "-vn",
+    "-af",
+    "aresample=async=1:first_pts=0",
+    "-ac",
+    "1",
+    "-ar",
+    "16000",
+    outputPath
+  ];
 }
 
 export async function downloadAudioFromOnlineVideo(

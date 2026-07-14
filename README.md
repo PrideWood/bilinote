@@ -108,6 +108,14 @@ WHISPER_MODEL_PATH=./models/ggml-large-v3-turbo.bin
 WHISPER_MODELS_DIR=./models
 WHISPER_LANGUAGE=auto
 WHISPER_CHUNK_SECONDS=900
+WHISPER_VAD_BIN_PATH=whisper-vad-speech-segments
+WHISPER_VAD_MODEL_PATH=./models/ggml-silero-v6.2.0.bin
+WHISPER_VAD_THRESHOLD=0.40
+WHISPER_VAD_MIN_SPEECH_MS=120
+WHISPER_VAD_MIN_SILENCE_MS=350
+WHISPER_VAD_WINDOWS_PER_BATCH=64
+WHISPER_SUBTITLE_CHUNK_OVERLAP_SECONDS=1.5
+WHISPER_DISABLE_GPU=0
 ```
 
 注意：
@@ -117,6 +125,12 @@ WHISPER_CHUNK_SECONDS=900
 - `WHISPER_LANGUAGE` 是未指定任务语言时的兜底值，推荐保持 `auto`；界面中的任务语言优先级更高。
 - `WHISPER_CHUNK_SECONDS` 控制长音频切片长度，默认 900 秒。每片完成后会写入 SRT/TXT 检查点并更新任务结果。
 - Whisper 的实时输出会映射为任务百分比，不再在整个转写阶段固定显示 45%。
+- 影视字幕模式会使用 `whisper-vad-speech-segments` 先定位真实对白，再把对白片段送给 Whisper；静音和纯配乐区不会直接参与转写。当前 Homebrew 的 `whisper-cpp` 已包含该工具，其他安装方式可用 `WHISPER_VAD_BIN_PATH` 指定路径。
+- Silero VAD 模型约 0.86 MB，字幕任务首次需要时会从 whisper.cpp 官方模型仓库自动下载并校验；离线环境可预先放到 `WHISPER_VAD_MODEL_PATH`。
+- VAD 默认参数偏向保留电影中的短句与轻声对白。若环境噪声导致误检，可略微提高 `WHISPER_VAD_THRESHOLD`；若漏掉轻声对白则应降低，建议在 `0.35` 到 `0.50` 之间小幅调整。
+- 对白窗口默认每 64 个为一批，避免长片生成过大的音频滤镜；15 分钟长音频切片会在边界两侧各保留 1.5 秒上下文，再按字幕中点只保留一次，避免切断边界对白。
+- 本地视频音轨抽取会保留容器时间轴。音轨比画面晚开始时，系统会补入等长静音，避免字幕整体提前。
+- 默认优先使用 Metal/GPU；如果显存缓冲分配失败，会自动用 CPU 重试。也可以设置 `WHISPER_DISABLE_GPU=1` 强制使用 CPU 排查兼容问题。
 
 ### 在线视频和字幕
 

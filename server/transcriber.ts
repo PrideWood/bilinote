@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import type { TranscriptSegment } from "./jobs.js";
+import { ensureWhisperVadModel } from "./vad.js";
 import { audioOutputDir, transcriptOutputDir } from "./video.js";
 
 const execFileAsync = promisify(execFile);
@@ -14,6 +15,9 @@ export async function transcribeAudio(
     modelPath?: string;
     signal?: AbortSignal;
     language?: string;
+    speechDetection?: boolean;
+    vadBinPath?: string;
+    vadModelPath?: string;
     onProgress?: (progress: number) => void;
     onPartial?: (segments: TranscriptSegment[]) => void;
   } = {}
@@ -26,6 +30,17 @@ export async function transcribeAudio(
   await assertReadable(modelPath, "未找到 Whisper 模型文件，请设置 WHISPER_MODEL_PATH。");
   await assertNonEmptyAudio(audioPath);
 
+  let vadBin: string | undefined;
+  let vadModelPath: string | undefined;
+  if (options.speechDetection) {
+    vadBin = options.vadBinPath || process.env.WHISPER_VAD_BIN_PATH || "whisper-vad-speech-segments";
+    await assertExecutable(
+      vadBin,
+      "影视字幕需要 whisper-vad-speech-segments。请升级 whisper.cpp，或设置 WHISPER_VAD_BIN_PATH。"
+    );
+    vadModelPath = await ensureWhisperVadModel(options.vadModelPath, options.signal);
+  }
+
   const duration = await getAudioDuration(audioPath);
   const chunkSeconds = Math.max(60, Number(process.env.WHISPER_CHUNK_SECONDS || 900));
   if (duration > chunkSeconds * 1.25) {
@@ -34,10 +49,27 @@ export async function transcribeAudio(
       modelPath,
       language,
       chunkSeconds,
+      speechDetection: options.speechDetection,
+      vadBin,
+      vadModelPath,
       signal: options.signal,
       onProgress: options.onProgress,
       onPartial: options.onPartial
     });
+  }
+
+  if (options.speechDetection && vadBin && vadModelPath) {
+    const segments = await transcribeSpeechAudio(audioPath, `${jobId}.speech`, {
+      whisperBin,
+      modelPath,
+      language,
+      vadBin,
+      vadModelPath,
+      signal: options.signal,
+      onProgress: options.onProgress
+    });
+    await writeTranscriptCheckpoint(jobId, segments);
+    return segments;
   }
 
   const outputBase = path.join(transcriptOutputDir, jobId);
@@ -64,9 +96,19 @@ interface ChunkTranscriptionOptions {
   modelPath: string;
   language: string;
   chunkSeconds: number;
+  speechDetection?: boolean;
+  vadBin?: string;
+  vadModelPath?: string;
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
   onPartial?: (segments: TranscriptSegment[]) => void;
+}
+
+interface AudioChunk {
+  path: string;
+  timelineOffset: number;
+  keepStart: number;
+  keepEnd: number;
 }
 
 async function transcribeAudioChunks(
@@ -74,10 +116,80 @@ async function transcribeAudioChunks(
   jobId: string,
   options: ChunkTranscriptionOptions
 ): Promise<TranscriptSegment[]> {
-  const chunkDir = path.join(audioOutputDir, `${jobId}.chunks`);
+  const chunkDir = path.join(audioOutputDir, `${jobId}.${options.speechDetection ? "speech-" : ""}chunks`);
   await mkdir(chunkDir, { recursive: true });
-  let chunks = await listAudioChunks(chunkDir);
+  const chunks = options.speechDetection
+    ? await prepareOverlappingAudioChunks(
+        audioPath,
+        chunkDir,
+        options.chunkSeconds,
+        positiveNumber(process.env.WHISPER_SUBTITLE_CHUNK_OVERLAP_SECONDS, 1.5),
+        options.signal
+      )
+    : await prepareSequentialAudioChunks(audioPath, chunkDir, options.chunkSeconds, options.signal);
   if (chunks.length === 0) {
+    throw new Error("长音频分段失败，未生成可转写的音频片段。");
+  }
+
+  const combined: TranscriptSegment[] = [];
+  for (let index = 0; index < chunks.length; index += 1) {
+    const chunk = chunks[index];
+    const chunkPath = chunk.path;
+    const partName = `${jobId}.${options.speechDetection ? "speech-" : ""}part-${String(index).padStart(3, "0")}`;
+    const outputBase = path.join(transcriptOutputDir, partName);
+    let segments = await readExistingTranscript(outputBase);
+    if (segments.length === 0) {
+      const onProgress = (chunkProgress: number) => {
+        const overall = ((index + chunkProgress / 100) / chunks.length) * 100;
+        options.onProgress?.(Math.min(99, overall));
+      };
+      if (options.speechDetection && options.vadBin && options.vadModelPath) {
+        segments = await transcribeSpeechAudio(chunkPath, partName, {
+          whisperBin: options.whisperBin,
+          modelPath: options.modelPath,
+          language: options.language,
+          vadBin: options.vadBin,
+          vadModelPath: options.vadModelPath,
+          signal: options.signal,
+          onProgress
+        });
+        await writeTranscriptFiles(outputBase, segments);
+      } else {
+        await runWhisper(options.whisperBin, options.modelPath, chunkPath, options.language, outputBase, {
+          signal: options.signal,
+          onProgress
+        });
+        segments = await readExistingTranscript(outputBase);
+      }
+    }
+
+    combined.push(
+      ...segments.filter((segment) => {
+        const midpoint = ((segment.end ?? segment.start) + segment.start) / 2;
+        return midpoint >= chunk.keepStart &&
+          (index === chunks.length - 1 ? midpoint <= chunk.keepEnd : midpoint < chunk.keepEnd);
+      }).map((segment) => ({
+        ...segment,
+        start: segment.start + chunk.timelineOffset,
+        end: segment.end === undefined ? undefined : segment.end + chunk.timelineOffset,
+        timestamp: formatTimestamp(segment.start + chunk.timelineOffset)
+      }))
+    );
+    await writeTranscriptCheckpoint(jobId, combined);
+    options.onPartial?.([...combined]);
+    options.onProgress?.(((index + 1) / chunks.length) * 100);
+  }
+  return combined;
+}
+
+async function prepareSequentialAudioChunks(
+  audioPath: string,
+  chunkDir: string,
+  chunkSeconds: number,
+  signal?: AbortSignal
+): Promise<AudioChunk[]> {
+  let chunkPaths = await listAudioChunks(chunkDir);
+  if (chunkPaths.length === 0) {
     await execFileAsync(
       "ffmpeg",
       [
@@ -87,52 +199,419 @@ async function transcribeAudioChunks(
         "-f",
         "segment",
         "-segment_time",
-        String(options.chunkSeconds),
+        String(chunkSeconds),
         "-reset_timestamps",
         "1",
         "-c:a",
         "pcm_s16le",
         path.join(chunkDir, "chunk-%03d.wav")
       ],
-      { signal: options.signal }
+      { signal }
     );
-    chunks = await listAudioChunks(chunkDir);
+    chunkPaths = await listAudioChunks(chunkDir);
   }
-  if (chunks.length === 0) {
-    throw new Error("长音频分段失败，未生成可转写的音频片段。");
-  }
-
-  const combined: TranscriptSegment[] = [];
+  const chunks: AudioChunk[] = [];
   let offset = 0;
-  for (let index = 0; index < chunks.length; index += 1) {
-    const chunkPath = chunks[index];
-    const outputBase = path.join(transcriptOutputDir, `${jobId}.part-${String(index).padStart(3, "0")}`);
-    let segments = await readExistingTranscript(outputBase);
-    if (segments.length === 0) {
-      await runWhisper(options.whisperBin, options.modelPath, chunkPath, options.language, outputBase, {
-        signal: options.signal,
-        onProgress: (chunkProgress) => {
-          const overall = ((index + chunkProgress / 100) / chunks.length) * 100;
-          options.onProgress?.(Math.min(99, overall));
-        }
-      });
-      segments = await readExistingTranscript(outputBase);
-    }
-
-    combined.push(
-      ...segments.map((segment) => ({
-        ...segment,
-        start: segment.start + offset,
-        end: segment.end === undefined ? undefined : segment.end + offset,
-        timestamp: formatTimestamp(segment.start + offset)
-      }))
-    );
-    offset += await getAudioDuration(chunkPath);
-    await writeTranscriptCheckpoint(jobId, combined);
-    options.onPartial?.([...combined]);
-    options.onProgress?.(((index + 1) / chunks.length) * 100);
+  for (const chunkPath of chunkPaths) {
+    const duration = await getAudioDuration(chunkPath);
+    chunks.push({ path: chunkPath, timelineOffset: offset, keepStart: 0, keepEnd: duration });
+    offset += duration;
   }
-  return combined;
+  return chunks;
+}
+
+async function prepareOverlappingAudioChunks(
+  audioPath: string,
+  chunkDir: string,
+  chunkSeconds: number,
+  overlapSeconds: number,
+  signal?: AbortSignal
+): Promise<AudioChunk[]> {
+  const duration = await getAudioDuration(audioPath);
+  const plan = buildOverlappingChunkPlan(duration, chunkSeconds, overlapSeconds);
+  const chunks: AudioChunk[] = [];
+  for (let index = 0; index < plan.length; index += 1) {
+    const window = plan[index];
+    const chunkPath = path.join(chunkDir, `chunk-${String(index).padStart(3, "0")}.wav`);
+    try {
+      if ((await stat(chunkPath)).size < 1024) {
+        throw new Error("incomplete chunk");
+      }
+    } catch {
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-v",
+          "error",
+          "-y",
+          "-ss",
+          ffmpegNumber(window.timelineOffset),
+          "-t",
+          ffmpegNumber(window.extractDuration),
+          "-i",
+          audioPath,
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-c:a",
+          "pcm_s16le",
+          chunkPath
+        ],
+        { signal, maxBuffer: 4 * 1024 * 1024 }
+      );
+    }
+    chunks.push({
+      path: chunkPath,
+      timelineOffset: window.timelineOffset,
+      keepStart: window.keepStart,
+      keepEnd: window.keepEnd
+    });
+  }
+  return chunks;
+}
+
+export function buildOverlappingChunkPlan(
+  duration: number,
+  chunkSeconds: number,
+  overlapSeconds: number
+): Array<{ timelineOffset: number; extractDuration: number; keepStart: number; keepEnd: number }> {
+  return Array.from({ length: Math.ceil(duration / chunkSeconds) }, (_, index) => {
+    const canonicalStart = index * chunkSeconds;
+    const canonicalEnd = Math.min(duration, (index + 1) * chunkSeconds);
+    const extractStart = Math.max(0, canonicalStart - overlapSeconds);
+    const extractEnd = Math.min(duration, canonicalEnd + overlapSeconds);
+    return {
+      timelineOffset: extractStart,
+      extractDuration: extractEnd - extractStart,
+      keepStart: canonicalStart - extractStart,
+      keepEnd: canonicalEnd - extractStart
+    };
+  });
+}
+
+export interface SpeechRange {
+  start: number;
+  end: number;
+}
+
+export interface CondensedSpeechWindow extends SpeechRange {
+  processedStart: number;
+  processedEnd: number;
+}
+
+interface SpeechTranscriptionOptions {
+  whisperBin: string;
+  modelPath: string;
+  language: string;
+  vadBin: string;
+  vadModelPath: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: number) => void;
+}
+
+async function transcribeSpeechAudio(
+  audioPath: string,
+  workId: string,
+  options: SpeechTranscriptionOptions
+): Promise<TranscriptSegment[]> {
+  const audioDuration = await getAudioDuration(audioPath);
+  const detected = await detectSpeechRanges(audioPath, options.vadBin, options.vadModelPath, options.signal);
+  const windows = buildSpeechWindows(detected, audioDuration);
+  if (windows.length === 0) {
+    options.onProgress?.(100);
+    return [];
+  }
+
+  const separatorSeconds = positiveNumber(process.env.WHISPER_VAD_SEPARATOR_SECONDS, 1.5);
+  const batchSize = Math.max(1, Math.floor(positiveNumber(process.env.WHISPER_VAD_WINDOWS_PER_BATCH, 64)));
+  const batches = Array.from({ length: Math.ceil(windows.length / batchSize) }, (_, index) =>
+    windows.slice(index * batchSize, (index + 1) * batchSize)
+  );
+  const mapped: TranscriptSegment[] = [];
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+    const batch = batches[batchIndex];
+    const timeline = buildCondensedTimeline(batch, separatorSeconds);
+    const batchLabel = String(batchIndex).padStart(3, "0");
+    const condensedAudioPath = path.join(audioOutputDir, `${workId}.batch-${batchLabel}.condensed.wav`);
+    await createCondensedSpeechAudio(audioPath, condensedAudioPath, timeline, separatorSeconds, options.signal);
+
+    const rawOutputBase = path.join(transcriptOutputDir, `${workId}.batch-${batchLabel}.raw`);
+    await runWhisper(
+      options.whisperBin,
+      options.modelPath,
+      condensedAudioPath,
+      options.language,
+      rawOutputBase,
+      {
+        signal: options.signal,
+        onProgress: (progress) =>
+          options.onProgress?.(((batchIndex + (progress / 100) * 0.9) / batches.length) * 100),
+        subtitleOptimized: true
+      }
+    );
+    const rawSegments = await readExistingTranscript(rawOutputBase);
+    const mapping = analyzeCondensedSegments(rawSegments, timeline);
+    mapped.push(...mapping.segments);
+    if (mapping.ambiguousWindowIndexes.length > 0) {
+      mapped.push(
+        ...(await transcribeAmbiguousWindows(
+          audioPath,
+          workId,
+          batchLabel,
+          mapping.ambiguousWindowIndexes.map((index) => batch[index]),
+          options,
+          (progress) =>
+            options.onProgress?.(((batchIndex + 0.9 + (progress / 100) * 0.1) / batches.length) * 100)
+        ))
+      );
+    }
+    options.onProgress?.(((batchIndex + 1) / batches.length) * 100);
+  }
+  return mapped.sort((left, right) => left.start - right.start);
+}
+
+async function transcribeAmbiguousWindows(
+  audioPath: string,
+  workId: string,
+  batchLabel: string,
+  windows: SpeechRange[],
+  options: SpeechTranscriptionOptions,
+  onProgress?: (progress: number) => void
+): Promise<TranscriptSegment[]> {
+  const retried: TranscriptSegment[] = [];
+  for (let index = 0; index < windows.length; index += 1) {
+    const window = windows[index];
+    const label = `${batchLabel}-${String(index).padStart(3, "0")}`;
+    const windowPath = path.join(audioOutputDir, `${workId}.retry-${label}.wav`);
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        "-y",
+        "-ss",
+        ffmpegNumber(window.start),
+        "-t",
+        ffmpegNumber(window.end - window.start),
+        "-i",
+        audioPath,
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        windowPath
+      ],
+      { signal: options.signal, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const outputBase = path.join(transcriptOutputDir, `${workId}.retry-${label}`);
+    await runWhisper(options.whisperBin, options.modelPath, windowPath, options.language, outputBase, {
+      signal: options.signal,
+      onProgress: (progress) => onProgress?.(((index + progress / 100) / windows.length) * 100),
+      subtitleOptimized: true
+    });
+    const segments = await readExistingTranscript(outputBase);
+    retried.push(
+      ...segments.flatMap((segment) => {
+        const start = window.start + Math.max(0, segment.start);
+        const end = Math.min(window.end, window.start + (segment.end ?? segment.start));
+        return end - start >= 0.04
+          ? [{ ...segment, start, end, timestamp: formatTimestamp(start) }]
+          : [];
+      })
+    );
+  }
+  return retried;
+}
+
+async function detectSpeechRanges(
+  audioPath: string,
+  vadBin: string,
+  vadModelPath: string,
+  signal?: AbortSignal
+): Promise<SpeechRange[]> {
+  const { stdout, stderr } = await execFileAsync(
+    vadBin,
+    [
+      "--vad-model",
+      vadModelPath,
+      "--file",
+      audioPath,
+      "--vad-threshold",
+      String(positiveNumber(process.env.WHISPER_VAD_THRESHOLD, 0.4)),
+      "--vad-min-speech-duration-ms",
+      String(positiveNumber(process.env.WHISPER_VAD_MIN_SPEECH_MS, 120)),
+      "--vad-min-silence-duration-ms",
+      String(positiveNumber(process.env.WHISPER_VAD_MIN_SILENCE_MS, 350)),
+      "--vad-max-speech-duration-s",
+      String(positiveNumber(process.env.WHISPER_VAD_MAX_SPEECH_SECONDS, 30)),
+      "--vad-speech-pad-ms",
+      String(positiveNumber(process.env.WHISPER_VAD_SPEECH_PAD_MS, 250)),
+      "--vad-samples-overlap",
+      String(positiveNumber(process.env.WHISPER_VAD_SAMPLES_OVERLAP, 0.1)),
+      "--no-prints"
+    ],
+    { signal, maxBuffer: 4 * 1024 * 1024 }
+  );
+  return parseVadSpeechSegments(`${String(stdout)}\n${String(stderr)}`);
+}
+
+export function parseVadSpeechSegments(output: string): SpeechRange[] {
+  return [...output.matchAll(/Speech segment \d+: start = ([\d.]+), end = ([\d.]+)/g)]
+    .map((match) => ({ start: Number(match[1]) / 100, end: Number(match[2]) / 100 }))
+    .filter((range) => Number.isFinite(range.start) && Number.isFinite(range.end) && range.end > range.start);
+}
+
+export function buildSpeechWindows(
+  ranges: SpeechRange[],
+  audioDuration: number,
+  mergeGapSeconds = positiveNumber(process.env.WHISPER_VAD_MERGE_GAP_SECONDS, 0.8),
+  maxWindowSeconds = positiveNumber(process.env.WHISPER_VAD_MAX_WINDOW_SECONDS, 30)
+): SpeechRange[] {
+  const normalized = ranges
+    .map((range) => ({
+      start: Math.max(0, Math.min(audioDuration, range.start)),
+      end: Math.max(0, Math.min(audioDuration, range.end))
+    }))
+    .filter((range) => range.end - range.start >= 0.08)
+    .sort((left, right) => left.start - right.start);
+  const windows: SpeechRange[] = [];
+  for (const range of normalized) {
+    const current = windows.at(-1);
+    if (
+      current &&
+      range.start - current.end <= mergeGapSeconds &&
+      Math.max(current.end, range.end) - current.start <= maxWindowSeconds
+    ) {
+      current.end = Math.max(current.end, range.end);
+    } else {
+      windows.push({ ...range });
+    }
+  }
+  return windows;
+}
+
+export function buildCondensedTimeline(
+  windows: SpeechRange[],
+  separatorSeconds = 1.5
+): CondensedSpeechWindow[] {
+  let processedOffset = 0;
+  return windows.map((window, index) => {
+    const duration = window.end - window.start;
+    const mapped = {
+      ...window,
+      processedStart: processedOffset,
+      processedEnd: processedOffset + duration
+    };
+    processedOffset = mapped.processedEnd + (index === windows.length - 1 ? 0 : separatorSeconds);
+    return mapped;
+  });
+}
+
+async function createCondensedSpeechAudio(
+  inputPath: string,
+  outputPath: string,
+  windows: CondensedSpeechWindow[],
+  separatorSeconds: number,
+  signal?: AbortSignal
+) {
+  const filters: string[] = [];
+  if (windows.length > 1) {
+    filters.push(`[0:a]asplit=${windows.length}${windows.map((_, index) => `[source${index}]`).join("")}`);
+  }
+  for (let index = 0; index < windows.length; index += 1) {
+    const source = windows.length === 1 ? "[0:a]" : `[source${index}]`;
+    filters.push(
+      `${source}atrim=start=${ffmpegNumber(windows[index].start)}:end=${ffmpegNumber(windows[index].end)},asetpts=PTS-STARTPTS[window${index}]`
+    );
+    if (index < windows.length - 1) {
+      filters.push(`anullsrc=r=16000:cl=mono:d=${ffmpegNumber(separatorSeconds)}[separator${index}]`);
+    }
+  }
+  const concatInputs = windows
+    .flatMap((_, index) =>
+      index < windows.length - 1 ? [`[window${index}]`, `[separator${index}]`] : [`[window${index}]`]
+    )
+    .join("");
+  filters.push(`${concatInputs}concat=n=${windows.length * 2 - 1}:v=0:a=1[out]`);
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-y",
+      "-i",
+      inputPath,
+      "-filter_complex",
+      filters.join(";"),
+      "-map",
+      "[out]",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      "-c:a",
+      "pcm_s16le",
+      outputPath
+    ],
+    { signal, maxBuffer: 4 * 1024 * 1024 }
+  );
+}
+
+export function mapCondensedSegments(
+  segments: TranscriptSegment[],
+  timeline: CondensedSpeechWindow[]
+): TranscriptSegment[] {
+  return analyzeCondensedSegments(segments, timeline).segments;
+}
+
+function analyzeCondensedSegments(
+  segments: TranscriptSegment[],
+  timeline: CondensedSpeechWindow[]
+): { segments: TranscriptSegment[]; ambiguousWindowIndexes: number[] } {
+  const mapped: TranscriptSegment[] = [];
+  const ambiguous = new Set<number>();
+  const overlapsBySegment = segments.map((segment) => {
+    const rawStart = Math.max(0, segment.start);
+    const rawEnd = segment.end ?? rawStart;
+    const indexes = timeline
+      .map((window, index) => ({ window, index }))
+      .filter(({ window }) => rawEnd > window.processedStart && rawStart < window.processedEnd)
+      .map(({ index }) => index);
+    if (indexes.length > 1) {
+      indexes.forEach((index) => ambiguous.add(index));
+    }
+    return { segment, rawStart, rawEnd, indexes };
+  });
+
+  for (const { segment, rawStart, rawEnd, indexes } of overlapsBySegment) {
+    if (!segment.text.trim() || rawEnd <= rawStart || indexes.length !== 1 || ambiguous.has(indexes[0])) {
+      continue;
+    }
+    const window = timeline[indexes[0]];
+    const overlapStart = Math.max(rawStart, window.processedStart);
+    const overlapEnd = Math.min(rawEnd, window.processedEnd);
+    if (overlapEnd - overlapStart < 0.04) {
+      continue;
+    }
+    const start = window.start + overlapStart - window.processedStart;
+    const end = window.start + overlapEnd - window.processedStart;
+    mapped.push({ start, end, timestamp: formatTimestamp(start), text: segment.text.trim() });
+  }
+
+  return { segments: mapped, ambiguousWindowIndexes: [...ambiguous].sort((left, right) => left - right) };
+}
+
+function ffmpegNumber(value: number): string {
+  return value.toFixed(3).replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
+}
+
+function positiveNumber(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 async function runWhisper(
@@ -141,12 +620,40 @@ async function runWhisper(
   audioPath: string,
   language: string,
   outputBase: string,
-  options: { signal?: AbortSignal; onProgress?: (progress: number) => void }
+  options: { signal?: AbortSignal; onProgress?: (progress: number) => void; subtitleOptimized?: boolean }
 ) {
-  await new Promise<void>((resolve, reject) => {
+  const args = ["-m", modelPath, "-f", audioPath, "-l", language, "-pp", "-otxt", "-osrt", "-of", outputBase];
+  if (options.subtitleOptimized) {
+    args.push("-mc", "0", "-nth", "0.45", "-sns");
+  }
+  const disableGpu = process.env.WHISPER_DISABLE_GPU === "1";
+  const firstArgs = disableGpu ? ["-ng", ...args] : args;
+  let result = await runWhisperProcess(whisperBin, firstArgs, options);
+  if (
+    result.code !== 0 &&
+    !disableGpu &&
+    !options.signal?.aborted &&
+    /(?:ggml_metal_buffer_init|failed to allocate buffer|metal.*allocat)/i.test(result.diagnostic)
+  ) {
+    result = await runWhisperProcess(whisperBin, ["-ng", ...args], options);
+  }
+  if (result.code !== 0) {
+    throw new Error(
+      `Whisper 转写失败（退出码 ${result.code ?? "未知"}）：${lastDiagnosticLine(result.diagnostic)}`
+    );
+  }
+  options.onProgress?.(100);
+}
+
+async function runWhisperProcess(
+  whisperBin: string,
+  args: string[],
+  options: { signal?: AbortSignal; onProgress?: (progress: number) => void }
+): Promise<{ code: number | null; diagnostic: string }> {
+  return new Promise((resolve, reject) => {
     const child = spawn(
       whisperBin,
-      ["-m", modelPath, "-f", audioPath, "-l", language, "-pp", "-otxt", "-osrt", "-of", outputBase],
+      args,
       { signal: options.signal }
     );
     let diagnostic = "";
@@ -163,12 +670,7 @@ async function runWhisper(
     child.stderr.on("data", handleOutput);
     child.on("error", reject);
     child.on("close", (code) => {
-      if (code === 0) {
-        options.onProgress?.(100);
-        resolve();
-      } else {
-        reject(new Error(`Whisper 转写失败（退出码 ${code ?? "未知"}）：${lastDiagnosticLine(diagnostic)}`));
-      }
+      resolve({ code, diagnostic });
     });
   });
 }
@@ -183,6 +685,10 @@ async function readExistingTranscript(outputBase: string): Promise<TranscriptSeg
 
 async function writeTranscriptCheckpoint(jobId: string, segments: TranscriptSegment[]) {
   const outputBase = path.join(transcriptOutputDir, jobId);
+  await writeTranscriptFiles(outputBase, segments);
+}
+
+async function writeTranscriptFiles(outputBase: string, segments: TranscriptSegment[]) {
   await Promise.all([
     writeFile(`${outputBase}.srt`, segmentsToSrt(segments), "utf8"),
     writeFile(`${outputBase}.txt`, segmentsToTxt(segments), "utf8")
@@ -293,25 +799,58 @@ export function mergeTranscriptSegments(segments: TranscriptSegment[]): Transcri
 }
 
 export function formatSubtitleSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
-  return segments.flatMap((segment) => {
-    const cues = splitSubtitleCues(segment.text.trim());
-    if (cues.length === 0) {
+  const ordered = segments
+    .map((segment, index) => ({ ...segment, text: segment.text.trim(), sourceIndex: index }))
+    .filter((segment) => segment.text && Number.isFinite(segment.start) && segment.start >= 0)
+    .sort((left, right) => left.start - right.start || left.sourceIndex - right.sourceIndex);
+  const cleaned: Array<TranscriptSegment & { end: number }> = [];
+  let repeatIdentity = "";
+  let repeatChainEnd = Number.NEGATIVE_INFINITY;
+
+  for (let index = 0; index < ordered.length; index += 1) {
+    const segment = ordered[index];
+    const inferredEnd = ordered.slice(index + 1).find((candidate) => candidate.start > segment.start)?.start;
+    const end = segment.end ?? inferredEnd ?? segment.start + 2;
+    if (!Number.isFinite(end) || end - segment.start < 0.08) {
+      continue;
+    }
+    const identity = normalizeSubtitleIdentity(segment.text);
+    if (identity && identity === repeatIdentity && segment.start <= repeatChainEnd + 0.35) {
+      repeatChainEnd = Math.max(repeatChainEnd, end);
+      continue;
+    }
+    cleaned.push({ ...segment, end });
+    repeatIdentity = identity;
+    repeatChainEnd = end;
+  }
+
+  const expanded = cleaned.flatMap((segment) => {
+    const cues = splitSubtitleCues(segment.text);
+    const duration = segment.end - segment.start;
+    return cues.map((text, index) => ({
+      start: segment.start + (duration * index) / cues.length,
+      end: segment.start + (duration * (index + 1)) / cues.length,
+      timestamp: "",
+      text
+    }));
+  });
+
+  return expanded.flatMap((segment, index) => {
+    const nextStart = expanded[index + 1]?.start ?? Number.POSITIVE_INFINITY;
+    const end = Math.min(segment.end ?? segment.start, segment.start + 7, nextStart);
+    if (end - segment.start < 0.08) {
       return [];
     }
-    const start = segment.start;
-    const end = Math.max(start + 0.8, segment.end ?? start + Math.max(2, cues.length * 1.5));
-    const cueDuration = (end - start) / cues.length;
-    return cues.map((text, index) => {
-      const cueStart = start + cueDuration * index;
-      const cueEnd = index === cues.length - 1 ? end : start + cueDuration * (index + 1);
-      return {
-        start: cueStart,
-        end: cueEnd,
-        timestamp: formatTimestamp(cueStart),
-        text
-      };
-    });
+    return [{ ...segment, end, timestamp: formatTimestamp(segment.start) }];
   });
+}
+
+function normalizeSubtitleIdentity(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .replace(/^[-–—]\s*/, "")
+    .replace(/[\p{P}\p{S}\s]+/gu, "");
 }
 
 function splitSubtitleCues(text: string): string[] {
@@ -382,7 +921,7 @@ async function assertExecutable(command: string, message: string) {
   }
 
   try {
-    await execFileAsync("which", [command]);
+    await execFileAsync(process.platform === "win32" ? "where" : "which", [command]);
   } catch {
     throw new Error(message);
   }
