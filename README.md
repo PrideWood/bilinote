@@ -8,6 +8,8 @@ BiliNote AI 是一个本地运行的视频学习笔记工具。它可以处理�
 - 粘贴在线视频链接：支持 YouTube、Bilibili、直链视频等。
 - 字幕优先：在线视频会先尝试抓取字幕；未抓到可用字幕时回退到 Whisper 转写。
 - 本地转写：通过 whisper.cpp 的 `whisper-cli` 处理音频。
+- 双任务模式：学习笔记模式生成总结与思维导图；影视字幕模式只生成字幕，跳过大模型总结。
+- 多语言与长视频：每个任务可选择对白语言，长音频默认按 15 分钟切片并保留阶段性字幕。
 - 知识总结：生成概览、核心结论、知识点树、逻辑脉络、时间轴、术语和复习问题。
 - 思维导图：单独调用大模型，按视频顺序生成概括性、多层级导图，节点可折叠、缩放、拖拽，并可跳转到对应视频时刻。
 - 导出：支持 `.txt`、`.srt`、Markdown 笔记导出，也可保存到 Obsidian vault。
@@ -104,14 +106,17 @@ MIND_MAP_TRANSCRIPT_CHUNK_CHARS=5000
 WHISPER_BIN_PATH=whisper-cli
 WHISPER_MODEL_PATH=./models/ggml-large-v3-turbo.bin
 WHISPER_MODELS_DIR=./models
-WHISPER_LANGUAGE=zh
+WHISPER_LANGUAGE=auto
+WHISPER_CHUNK_SECONDS=900
 ```
 
 注意：
 
 - 这里选择的是模型文件，不是运行时精度开关。
 - 如果要使用 int8、Q8、F16 等量化/精度变体，通常需要准备对应的 ggml 模型文件，再把 `WHISPER_MODEL_PATH` 指向它。
-- `WHISPER_LANGUAGE` 传给 `whisper-cli -l`。如果视频语种经常变化，可以改成 `auto` 或按任务调整。
+- `WHISPER_LANGUAGE` 是未指定任务语言时的兜底值，推荐保持 `auto`；界面中的任务语言优先级更高。
+- `WHISPER_CHUNK_SECONDS` 控制长音频切片长度，默认 900 秒。每片完成后会写入 SRT/TXT 检查点并更新任务结果。
+- Whisper 的实时输出会映射为任务百分比，不再在整个转写阶段固定显示 45%。
 
 ### 在线视频和字幕
 

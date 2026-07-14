@@ -807,8 +807,13 @@ button {
   gap: 10px;
 }
 
+.task-purpose-control {
+  width: min(360px, 100%);
+}
+
 .local-mode-panel {
   display: grid;
+  gap: 12px;
   width: min(620px, 100%);
   justify-items: center;
 }
@@ -820,6 +825,27 @@ button {
 .local-mode-control {
   width: 100%;
   grid-template-columns: repeat(3, 1fr);
+}
+
+.speech-language-control {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #4b5565;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.speech-language-control select {
+  min-width: 180px;
+  height: 36px;
+  border: 1px solid #d8dee9;
+  border-radius: 8px;
+  padding: 0 10px;
+  background: #fff;
+  color: #1f2937;
 }
 
 .caption-toggle {
@@ -959,10 +985,12 @@ button {
 
 .history-actions-cell {
   display: flex;
+  gap: 4px;
   justify-content: flex-end;
 }
 
-.delete-job-button {
+.delete-job-button,
+.cancel-job-button {
   display: grid;
   place-items: center;
   width: 36px;
@@ -972,6 +1000,14 @@ button {
   background: transparent;
   color: #7b8494;
   cursor: pointer;
+}
+
+.cancel-job-button:hover,
+.cancel-job-button:focus {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+  outline: none;
 }
 
 .delete-job-button:hover,

@@ -62,6 +62,8 @@ interface ProcessingInfo {
   label: string;
   detail?: string;
   whisperModel?: string;
+  purpose?: TaskPurpose;
+  speechLanguage?: string;
 }
 
 interface JobRecord {
@@ -178,6 +180,7 @@ type AppLanguage = "zh" | "en";
 type AppTheme = "light" | "dark";
 type ThemePreference = AppTheme | null;
 type LocalTranscriptMode = "auto" | "whisper" | "subtitle";
+type TaskPurpose = "knowledge" | "subtitles";
 
 interface YouTubePlayer {
   destroy: () => void;
@@ -217,6 +220,10 @@ const copy = {
     localAuto: "自动字幕优先",
     localWhisper: "强制 Whisper",
     localSubtitle: "使用字幕文件",
+    taskPurpose: "任务用途",
+    knowledgeMode: "学习笔记",
+    subtitleMode: "影视字幕",
+    speechLanguage: "对白语言",
     delete: "删除",
     deleteVideo: "删除视频",
     deleteConfirmTitle: "删除这条历史视频？",
@@ -261,6 +268,7 @@ const copy = {
     renameFailed: "重命名失败",
     save: "保存",
     cancel: "取消",
+    cancelTask: "取消任务",
     edit: "编辑",
     editTitle: "编辑标题",
     notes: "笔记",
@@ -305,6 +313,10 @@ const copy = {
     localAuto: "Subtitles first",
     localWhisper: "Force Whisper",
     localSubtitle: "Use subtitle file",
+    taskPurpose: "Task purpose",
+    knowledgeMode: "Study notes",
+    subtitleMode: "Film subtitles",
+    speechLanguage: "Spoken language",
     delete: "Delete",
     deleteVideo: "Delete video",
     deleteConfirmTitle: "Delete this video?",
@@ -349,6 +361,7 @@ const copy = {
     renameFailed: "Rename failed",
     save: "Save",
     cancel: "Cancel",
+    cancelTask: "Cancel job",
     edit: "Edit",
     editTitle: "Edit title",
     notes: "Notes",
@@ -400,6 +413,12 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [onlineUrl, setOnlineUrl] = useState("");
   const [localTranscriptMode, setLocalTranscriptMode] = useState<LocalTranscriptMode>("auto");
+  const [taskPurpose, setTaskPurpose] = useState<TaskPurpose>(
+    () => window.localStorage.getItem("bilinote-task-purpose") === "subtitles" ? "subtitles" : "knowledge"
+  );
+  const [speechLanguage, setSpeechLanguage] = useState(
+    () => window.localStorage.getItem("bilinote-speech-language") ?? "auto"
+  );
   const [localSubtitleFile, setLocalSubtitleFile] = useState<File | null>(null);
   const [modelInfoOpen, setModelInfoOpen] = useState(false);
   const [installCandidate, setInstallCandidate] = useState<WhisperModel | null>(null);
@@ -476,6 +495,11 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem("bilinote-whisper-model", selectedWhisperModelPath);
   }, [selectedWhisperModelPath]);
+
+  useEffect(() => {
+    window.localStorage.setItem("bilinote-task-purpose", taskPurpose);
+    window.localStorage.setItem("bilinote-speech-language", speechLanguage);
+  }, [taskPurpose, speechLanguage]);
 
   useEffect(() => {
     window.localStorage.setItem("bilinote-api-settings", JSON.stringify(apiSettings));
@@ -661,6 +685,18 @@ export default function App() {
     await loadJobs();
   }
 
+  async function cancelJob(jobId: string) {
+    const response = await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(payload.error ?? t("cancelTask"));
+    }
+    if (selectedJobId === jobId) {
+      setSelectedJob(payload);
+    }
+    await loadJobs();
+  }
+
   async function handleVideoUpload(file: File | undefined, subtitleFile?: File | null) {
     if (!file) {
       return;
@@ -676,6 +712,8 @@ export default function App() {
       }
       formData.append("manualTranscript", "");
       formData.append("localTranscriptMode", localTranscriptMode);
+      formData.append("taskPurpose", taskPurpose);
+      formData.append("speechLanguage", speechLanguage);
       formData.append("whisperModelPath", selectedWhisperModelPath);
       formData.append("apiConfig", JSON.stringify(buildApiConfigPayload(apiSettings)));
       formData.append("notes", "");
@@ -719,6 +757,8 @@ export default function App() {
         },
         body: JSON.stringify({
           url,
+          taskPurpose,
+          speechLanguage,
           whisperModelPath: selectedWhisperModelPath,
           apiConfig: buildApiConfigPayload(apiSettings),
           notes: ""
@@ -1039,12 +1079,17 @@ export default function App() {
             onReloadJobs={loadJobs}
             onOpenJob={openJob}
             onDeleteJob={deleteJob}
+            onCancelJob={cancelJob}
             onSubmitOnlineVideo={handleOnlineVideoSubmit}
             onUploadVideo={handleVideoUpload}
             localTranscriptMode={localTranscriptMode}
             localSubtitleFile={localSubtitleFile}
+            taskPurpose={taskPurpose}
+            speechLanguage={speechLanguage}
             onChangeLocalTranscriptMode={setLocalTranscriptMode}
             onChangeLocalSubtitleFile={setLocalSubtitleFile}
+            onChangeTaskPurpose={setTaskPurpose}
+            onChangeSpeechLanguage={setSpeechLanguage}
             query={query}
             submitting={submitting}
             t={t}
@@ -1088,12 +1133,17 @@ function HomeView({
   onReloadJobs,
   onOpenJob,
   onDeleteJob,
+  onCancelJob,
   onSubmitOnlineVideo,
   onUploadVideo,
   localTranscriptMode,
   localSubtitleFile,
+  taskPurpose,
+  speechLanguage,
   onChangeLocalTranscriptMode,
   onChangeLocalSubtitleFile,
+  onChangeTaskPurpose,
+  onChangeSpeechLanguage,
   query,
   submitting,
   t,
@@ -1107,12 +1157,17 @@ function HomeView({
   onReloadJobs: () => Promise<void>;
   onOpenJob: (id: string) => void;
   onDeleteJob: (id: string) => Promise<void>;
+  onCancelJob: (id: string) => Promise<void>;
   onSubmitOnlineVideo: (event: FormEvent<HTMLFormElement>) => Promise<void>;
   onUploadVideo: (file: File | undefined, subtitleFile?: File | null) => Promise<void>;
   localTranscriptMode: LocalTranscriptMode;
   localSubtitleFile: File | null;
+  taskPurpose: TaskPurpose;
+  speechLanguage: string;
   onChangeLocalTranscriptMode: (value: LocalTranscriptMode) => void;
   onChangeLocalSubtitleFile: (file: File | null) => void;
+  onChangeTaskPurpose: (value: TaskPurpose) => void;
+  onChangeSpeechLanguage: (value: string) => void;
   query: string;
   submitting: boolean;
   t: (key: CopyKey) => string;
@@ -1194,6 +1249,22 @@ function HomeView({
           <img alt="BiliNote" className="start-logo" src="/bilinote-logo.png" />
           <p>{t("startSubtitle")}</p>
         </div>
+        <div aria-label={t("taskPurpose")} className="segmented-control task-purpose-control">
+          <button
+            className={taskPurpose === "knowledge" ? "active" : ""}
+            onClick={() => onChangeTaskPurpose("knowledge")}
+            type="button"
+          >
+            {t("knowledgeMode")}
+          </button>
+          <button
+            className={taskPurpose === "subtitles" ? "active" : ""}
+            onClick={() => onChangeTaskPurpose("subtitles")}
+            type="button"
+          >
+            {t("subtitleMode")}
+          </button>
+        </div>
         <form className="url-submit home-url-submit" onSubmit={(event) => void onSubmitOnlineVideo(event)}>
           <input
             disabled={submitting}
@@ -1230,6 +1301,20 @@ function HomeView({
         </div>
         {subtitleOptionsOpen && (
           <div className="local-mode-panel">
+            <label className="speech-language-control">
+              <span>{t("speechLanguage")}</span>
+              <select value={speechLanguage} onChange={(event) => onChangeSpeechLanguage(event.target.value)}>
+                <option value="auto">Auto</option>
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+                <option value="fr">Français</option>
+                <option value="ja">日本語</option>
+                <option value="ko">한국어</option>
+                <option value="es">Español</option>
+                <option value="de">Deutsch</option>
+                <option value="it">Italiano</option>
+              </select>
+            </label>
             <input
               accept=".srt,.vtt,text/vtt,application/x-subrip"
               disabled={submitting}
@@ -1411,6 +1496,22 @@ function HomeView({
                 <span>{formatStatus(job.status, language)}{job.status !== "done" ? ` ${job.progress}%` : ""}</span>
               </span>
               <span className="history-actions-cell">
+                {job.status !== "done" && job.status !== "failed" && (
+                  <button
+                    aria-label={t("cancelTask")}
+                    className="cancel-job-button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void onCancelJob(job.id).catch((err) => {
+                        setRenameError(err instanceof Error ? err.message : t("cancelTask"));
+                      });
+                    }}
+                    title={t("cancelTask")}
+                    type="button"
+                  >
+                    ■
+                  </button>
+                )}
                 <button
                   aria-label={t("deleteVideo")}
                   className="delete-job-button"
@@ -1573,6 +1674,8 @@ function DetailView({
   const sourceUrl = job?.result?.video.sourceUrl;
   const jobId = job?.id;
   const currentSegment = findCurrentSegment(transcript, playbackTime);
+  const isSubtitleJob = job?.result?.processing?.purpose === "subtitles";
+  const visibleDetailTabs = isSubtitleJob ? (["转录"] as const) : detailTabs;
 
   function cancelExportClose() {
     if (exportCloseTimerRef.current !== null) {
@@ -1709,10 +1812,12 @@ function DetailView({
               <div className="export-dropdown">
                 <a href={`/api/jobs/${job.id}/transcript.txt`}>{t("exportTxt")}</a>
                 <a href={`/api/jobs/${job.id}/transcript.srt`}>{t("exportSrt")}</a>
-                <a href={`/api/jobs/${job.id}/notes.md`}>{t("exportMd")}</a>
-                <button disabled={savingNote} onClick={() => void saveNotesToObsidian()} type="button">
-                  {savingNote ? t("saving") : t("saveObsidian")}
-                </button>
+                {!isSubtitleJob && <a href={`/api/jobs/${job.id}/notes.md`}>{t("exportMd")}</a>}
+                {!isSubtitleJob && (
+                  <button disabled={savingNote} onClick={() => void saveNotesToObsidian()} type="button">
+                    {savingNote ? t("saving") : t("saveObsidian")}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1771,7 +1876,7 @@ function DetailView({
         <aside className="transcript-column">
           <div className="content-toolbar">
             <div className="detail-tabs">
-              {detailTabs.map((tab) => (
+              {visibleDetailTabs.map((tab) => (
                 <button
                   className={activeTab === tab ? "active" : ""}
                   key={tab}

@@ -49,6 +49,7 @@ export interface MindMapSummaryNode {
 }
 
 export type TranscriptSource = "manual" | "subtitle" | "whisper" | "cache";
+export type TaskPurpose = "knowledge" | "subtitles";
 
 export interface JobResult {
   video: {
@@ -68,6 +69,8 @@ export interface JobResult {
     label: string;
     detail?: string;
     whisperModel?: string;
+    purpose?: TaskPurpose;
+    speechLanguage?: string;
   };
 }
 
@@ -132,6 +135,27 @@ export function deleteJob(id: string): boolean {
     persistJobs();
   }
   return deleted;
+}
+
+export function failInterruptedJobs(): number {
+  let count = 0;
+  for (const [id, job] of jobs) {
+    if (job.status === "done" || job.status === "failed") {
+      continue;
+    }
+    count += 1;
+    jobs.set(id, {
+      ...job,
+      status: "failed",
+      message: "服务曾中断；已保留完成的分段结果，可重新创建任务继续处理",
+      error: "服务中断导致任务停止",
+      updatedAt: new Date().toISOString()
+    });
+  }
+  if (count > 0) {
+    persistJobs();
+  }
+  return count;
 }
 
 function loadPersistedJobs(): Map<string, JobRecord> {
