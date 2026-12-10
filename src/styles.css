@@ -807,8 +807,13 @@ button {
   gap: 10px;
 }
 
+.task-purpose-control {
+  width: min(360px, 100%);
+}
+
 .local-mode-panel {
   display: grid;
+  gap: 12px;
   width: min(620px, 100%);
   justify-items: center;
 }
@@ -820,6 +825,27 @@ button {
 .local-mode-control {
   width: 100%;
   grid-template-columns: repeat(3, 1fr);
+}
+
+.speech-language-control {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #4b5565;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.speech-language-control select {
+  min-width: 180px;
+  height: 36px;
+  border: 1px solid #d8dee9;
+  border-radius: 8px;
+  padding: 0 10px;
+  background: #fff;
+  color: #1f2937;
 }
 
 .caption-toggle {
@@ -875,10 +901,40 @@ button {
   width: min(420px, 45vw);
 }
 
+.history-bulk-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: -12px 0 18px;
+  color: #4b5565;
+  font-weight: 700;
+}
+
+.history-video-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.history-select-checkbox,
+.history-video-heading input {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  accent-color: #4f6df5;
+  cursor: pointer;
+}
+
+.history-select-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
 .table-head,
 .history-row {
   display: grid;
-  grid-template-columns: minmax(360px, 1fr) 220px 230px 150px 48px;
+  grid-template-columns: minmax(360px, 1fr) 220px 230px 150px 92px;
   align-items: center;
   gap: 18px;
 }
@@ -959,10 +1015,14 @@ button {
 
 .history-actions-cell {
   display: flex;
+  gap: 4px;
   justify-content: flex-end;
 }
 
-.delete-job-button {
+.delete-job-button,
+.cancel-job-button,
+.retry-job-button,
+.export-job-button {
   display: grid;
   place-items: center;
   width: 36px;
@@ -972,6 +1032,61 @@ button {
   background: transparent;
   color: #7b8494;
   cursor: pointer;
+}
+
+.export-job-button svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.export-job-button:hover,
+.export-job-button:focus,
+.retry-job-button:not(:disabled):hover,
+.retry-job-button:not(:disabled):focus {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  outline: none;
+}
+
+.bulk-export-dialog label {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+  color: #374151;
+  font-weight: 700;
+}
+
+.bulk-export-dialog select {
+  height: 40px;
+  border: 1px solid #d8dee9;
+  border-radius: 8px;
+  padding: 0 10px;
+  background: #fff;
+  color: #202734;
+}
+
+.retry-job-button {
+  font-size: 23px;
+  line-height: 1;
+}
+
+.retry-job-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.cancel-job-button:hover,
+.cancel-job-button:focus {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+  outline: none;
 }
 
 .delete-job-button:hover,
@@ -1369,6 +1484,35 @@ button {
 .inline-notice {
   margin: 12px 28px 0;
   overflow-wrap: anywhere;
+}
+
+.dismissible-notice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.dismissible-notice button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #667085;
+  cursor: pointer;
+  font-size: 20px;
+  line-height: 1;
+  padding: 0;
+}
+
+.dismissible-notice button:hover,
+.dismissible-notice button:focus {
+  background: #eef3fb;
+  color: #374151;
+  outline: none;
 }
 
 .detail-grid {
@@ -2105,6 +2249,17 @@ ul {
   color: #9aa7bd;
 }
 
+:root[data-theme="dark"] .history-bulk-bar,
+:root[data-theme="dark"] .bulk-export-dialog label {
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .bulk-export-dialog select {
+  border-color: #334155;
+  background: #111c2f;
+  color: #e5e7eb;
+}
+
 :root[data-theme="dark"] .model-info-popover strong {
   color: #e5e7eb;
 }
@@ -2293,7 +2448,9 @@ ul {
 :root[data-theme="dark"] .history-pagination button:focus,
 :root[data-theme="dark"] .export-dropdown a:hover,
 :root[data-theme="dark"] .export-dropdown button:hover,
-:root[data-theme="dark"] .export-dropdown button:focus {
+:root[data-theme="dark"] .export-dropdown button:focus,
+:root[data-theme="dark"] .dismissible-notice button:hover,
+:root[data-theme="dark"] .dismissible-notice button:focus {
   background: #1e293b;
 }
 

@@ -1,5 +1,6 @@
 import OpenAI from "openai";
 import type { KnowledgeSummary, TranscriptSegment } from "./jobs.js";
+import { capitalizeSentenceStarts } from "./transcript-text.js";
 
 export interface SummaryResult {
   shortSummary: string;
@@ -40,7 +41,7 @@ export async function correctTranscriptSegments(input: {
 }): Promise<TranscriptSegment[]> {
   const provider = resolveProviderConfig(input.apiConfig);
   if (!provider.apiKey || input.segments.length === 0) {
-    return input.segments;
+    return capitalizeSentenceStarts(input.segments);
   }
 
   const modelTimeoutMs = Number(process.env.TRANSCRIPT_CORRECTION_TIMEOUT_MS || 60000);
@@ -60,7 +61,7 @@ export async function correctTranscriptSegments(input: {
     {
       role: "system",
       content:
-        "你是一个中文视频转录校对助手。只修正语音转写中的错别字、同音字、明显断句和专有名词错误；不要总结、不要扩写、不要改变原意。严格输出 JSON。"
+        "你是视频转录校对助手。只修正语音转写中的错别字、同音字、明显断句、专有名词及英文句首大小写错误；每个英文句子的首个单词首字母应大写。不要总结、不要扩写、不要改变原意。严格输出 JSON。"
     },
     {
       role: "user",
@@ -87,16 +88,16 @@ export async function correctTranscriptSegments(input: {
     );
     const text = response.choices[0]?.message?.content;
     if (!text) {
-      return input.segments;
+      return capitalizeSentenceStarts(input.segments);
     }
 
     const parsed = parseModelJson(text);
     const corrected = Array.isArray(parsed.segments) ? parsed.segments : [];
     if (corrected.length === 0) {
-      return input.segments;
+      return capitalizeSentenceStarts(input.segments);
     }
 
-    return input.segments.map((segment, index) => {
+    return capitalizeSentenceStarts(input.segments.map((segment, index) => {
       const item = corrected.find((candidate) => {
         const record =
           typeof candidate === "object" && candidate ? (candidate as Record<string, unknown>) : {};
@@ -105,9 +106,9 @@ export async function correctTranscriptSegments(input: {
       const record = typeof item === "object" && item ? (item as Record<string, unknown>) : {};
       const textValue = typeof record.text === "string" ? record.text.trim() : "";
       return textValue ? { ...segment, text: textValue } : segment;
-    });
+    }));
   } catch {
-    return input.segments;
+    return capitalizeSentenceStarts(input.segments);
   }
 }
 
@@ -243,10 +244,10 @@ export async function summarizeKnowledgeTranscript(
     });
     return summary;
   } catch (error) {
-    if (isRecoverableModelError(error)) {
-      return buildLocalKnowledgeFallback(input, error instanceof Error ? error.message : "模型暂不可用");
+    if (input.signal?.aborted) {
+      throw error;
     }
-    throw error;
+    return buildLocalKnowledgeFallback(input, error instanceof Error ? error.message : "模型暂不可用");
   }
 }
 
@@ -843,7 +844,7 @@ function isRecoverableModelError(error: unknown): boolean {
     return false;
   }
 
-  return /429|rate limit|timeout|timed out|超过 \d+ 秒|503|502|504|JSON 格式/i.test(
+  return /429|rate limit|timeout|timed out|超过 \d+ 秒|503|502|504|JSON 格式|未返回总结内容|empty response/i.test(
     error.message
   );
 }

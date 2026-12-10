@@ -8,10 +8,14 @@ BiliNote AI 是一个本地运行的视频学习笔记工具。它可以处理�
 - 粘贴在线视频链接：支持 YouTube、Bilibili、直链视频等。
 - 字幕优先：在线视频会先尝试抓取字幕；未抓到可用字幕时回退到 Whisper 转写。
 - 本地转写：通过 whisper.cpp 的 `whisper-cli` 处理音频。
+- 双任务模式：学习笔记模式生成总结与思维导图；影视字幕模式只生成字幕，跳过大模型总结。
+- 多语言与长视频：每个任务可选择对白语言，长音频默认按 15 分钟切片并保留阶段性字幕。
 - 知识总结：生成概览、核心结论、知识点树、逻辑脉络、时间轴、术语和复习问题。
 - 思维导图：单独调用大模型，按视频顺序生成概括性、多层级导图，节点可折叠、缩放、拖拽，并可跳转到对应视频时刻。
 - 导出：支持 `.txt`、`.srt`、Markdown 笔记导出，也可保存到 Obsidian vault。
-- 历史记录：任务记录保存在本地 `uploads/jobs.json`。
+- 历史记录：任务记录保存在本地 `uploads/jobs.json`。完成的任务可从列表直接导出 SRT、TXT 或 Markdown；可跨分页多选已完成或失败的任务，批量删除需再次确认，批量导出会按所选格式打包为 ZIP。正在处理的任务不能批量删除。
+- 批量导入：本地音视频可一次多选；有编号的整批文件按编号排序，其余按选择顺序排队，任务逐个转录。支持 mp4、mov、mkv、webm、mp3、m4a、wav、flac、aac、ogg。
+- 转录校正：应用会校正英文句首大小写与独立的代词 `I`；页面显示、单项导出、批量导出和保存到 Obsidian 使用一致的校正文本。
 
 ## 环境要求
 
@@ -104,14 +108,32 @@ MIND_MAP_TRANSCRIPT_CHUNK_CHARS=5000
 WHISPER_BIN_PATH=whisper-cli
 WHISPER_MODEL_PATH=./models/ggml-large-v3-turbo.bin
 WHISPER_MODELS_DIR=./models
-WHISPER_LANGUAGE=zh
+WHISPER_LANGUAGE=auto
+WHISPER_CHUNK_SECONDS=900
+WHISPER_VAD_BIN_PATH=whisper-vad-speech-segments
+WHISPER_VAD_MODEL_PATH=./models/ggml-silero-v6.2.0.bin
+WHISPER_VAD_THRESHOLD=0.40
+WHISPER_VAD_MIN_SPEECH_MS=120
+WHISPER_VAD_MIN_SILENCE_MS=350
+WHISPER_VAD_WINDOWS_PER_BATCH=64
+WHISPER_VAD_RETRY_SEPARATOR_SECONDS=3
+WHISPER_SUBTITLE_CHUNK_OVERLAP_SECONDS=1.5
+WHISPER_DISABLE_GPU=0
 ```
 
 注意：
 
 - 这里选择的是模型文件，不是运行时精度开关。
 - 如果要使用 int8、Q8、F16 等量化/精度变体，通常需要准备对应的 ggml 模型文件，再把 `WHISPER_MODEL_PATH` 指向它。
-- `WHISPER_LANGUAGE` 传给 `whisper-cli -l`。如果视频语种经常变化，可以改成 `auto` 或按任务调整。
+- `WHISPER_LANGUAGE` 是未指定任务语言时的兜底值，推荐保持 `auto`；界面中的任务语言优先级更高。
+- `WHISPER_CHUNK_SECONDS` 控制长音频切片长度，默认 900 秒。每片完成后会写入 SRT/TXT 检查点并更新任务结果。
+- Whisper 的实时输出会映射为任务百分比，不再在整个转写阶段固定显示 45%。
+- 所有 Whisper 转写（知识总结与影视字幕）都会使用 `whisper-vad-speech-segments` 先定位真实语音，再把语音片段送给 Whisper；静音和纯配乐区不会直接参与转写。当前 Homebrew 的 `whisper-cpp` 已包含该工具，其他安装方式可用 `WHISPER_VAD_BIN_PATH` 指定路径。
+- Silero VAD 模型约 0.86 MB，Whisper 任务首次需要时会从 whisper.cpp 官方模型仓库自动下载并校验；离线环境可预先放到 `WHISPER_VAD_MODEL_PATH`。
+- VAD 默认参数偏向保留电影中的短句与轻声对白。若环境噪声导致误检，可略微提高 `WHISPER_VAD_THRESHOLD`；若漏掉轻声对白则应降低，建议在 `0.35` 到 `0.50` 之间小幅调整。
+- 对白窗口默认每 64 个为一批，避免长片生成过大的音频滤镜；15 分钟长音频切片会在边界两侧各保留 1.5 秒上下文，再按字幕中点只保留一次，避免切断边界对白。
+- 本地视频音轨抽取会保留容器时间轴。音轨比画面晚开始时，系统会补入等长静音，避免字幕整体提前。
+- 默认优先使用 Metal/GPU；如果显存缓冲分配失败，会自动用 CPU 重试。也可以设置 `WHISPER_DISABLE_GPU=1` 强制使用 CPU 排查兼容问题。
 
 ### 在线视频和字幕
 

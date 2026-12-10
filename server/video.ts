@@ -23,7 +23,7 @@ export async function ensureStorageDirs() {
 }
 
 export function isSupportedVideo(filename: string): boolean {
-  return [".mp4", ".mov", ".mkv", ".webm"].includes(path.extname(filename).toLowerCase());
+  return [".mp4", ".mov", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg"].includes(path.extname(filename).toLowerCase());
 }
 
 export function isSupportedSubtitle(filename: string): boolean {
@@ -49,8 +49,8 @@ export async function extractAudio(
 
   await execFileAsync(
     "ffmpeg",
-    ["-y", "-i", videoPath, "-vn", "-ac", "1", "-ar", "16000", audioPath],
-    { signal: options.signal }
+    buildAudioExtractionArgs(videoPath, audioPath),
+    { signal: options.signal, maxBuffer: 4 * 1024 * 1024 }
   );
 
   return audioPath;
@@ -88,7 +88,7 @@ export async function extractAudioFromUrl(
   url: string,
   jobId: string,
   referer = "https://www.bilibili.com/",
-  options: { signal?: AbortSignal } = {}
+  options: { signal?: AbortSignal; preserveTimeline?: boolean } = {}
 ): Promise<string> {
   await ensureStorageDirs();
   const audioPath = path.join(audioOutputDir, `${jobId}.wav`);
@@ -96,22 +96,43 @@ export async function extractAudioFromUrl(
   await execFileAsync(
     "ffmpeg",
     [
+      "-v",
+      "error",
       "-y",
       "-headers",
       `User-Agent: Mozilla/5.0\r\nReferer: ${referer}\r\n`,
       "-i",
       url,
       "-vn",
+      ...(options.preserveTimeline ? ["-af", "aresample=async=1:first_pts=0"] : []),
       "-ac",
       "1",
       "-ar",
       "16000",
       audioPath
     ],
-    { signal: options.signal }
+    { signal: options.signal, maxBuffer: 4 * 1024 * 1024 }
   );
 
   return audioPath;
+}
+
+export function buildAudioExtractionArgs(inputPath: string, outputPath: string): string[] {
+  return [
+    "-v",
+    "error",
+    "-y",
+    "-i",
+    inputPath,
+    "-vn",
+    "-af",
+    "aresample=async=1:first_pts=0",
+    "-ac",
+    "1",
+    "-ar",
+    "16000",
+    outputPath
+  ];
 }
 
 export async function downloadAudioFromOnlineVideo(
