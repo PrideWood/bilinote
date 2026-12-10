@@ -901,10 +901,40 @@ button {
   width: min(420px, 45vw);
 }
 
+.history-bulk-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: -12px 0 18px;
+  color: #4b5565;
+  font-weight: 700;
+}
+
+.history-video-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.history-select-checkbox,
+.history-video-heading input {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  accent-color: #4f6df5;
+  cursor: pointer;
+}
+
+.history-select-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
 .table-head,
 .history-row {
   display: grid;
-  grid-template-columns: minmax(360px, 1fr) 220px 230px 150px 48px;
+  grid-template-columns: minmax(360px, 1fr) 220px 230px 150px 92px;
   align-items: center;
   gap: 18px;
 }
@@ -990,7 +1020,9 @@ button {
 }
 
 .delete-job-button,
-.cancel-job-button {
+.cancel-job-button,
+.retry-job-button,
+.export-job-button {
   display: grid;
   place-items: center;
   width: 36px;
@@ -1000,6 +1032,53 @@ button {
   background: transparent;
   color: #7b8494;
   cursor: pointer;
+}
+
+.export-job-button svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.export-job-button:hover,
+.export-job-button:focus,
+.retry-job-button:not(:disabled):hover,
+.retry-job-button:not(:disabled):focus {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  outline: none;
+}
+
+.bulk-export-dialog label {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+  color: #374151;
+  font-weight: 700;
+}
+
+.bulk-export-dialog select {
+  height: 40px;
+  border: 1px solid #d8dee9;
+  border-radius: 8px;
+  padding: 0 10px;
+  background: #fff;
+  color: #202734;
+}
+
+.retry-job-button {
+  font-size: 23px;
+  line-height: 1;
+}
+
+.retry-job-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
 }
 
 .cancel-job-button:hover,
@@ -2168,6 +2247,17 @@ ul {
 :root[data-theme="dark"] .dependency-row small,
 :root[data-theme="dark"] .model-info-popover p {
   color: #9aa7bd;
+}
+
+:root[data-theme="dark"] .history-bulk-bar,
+:root[data-theme="dark"] .bulk-export-dialog label {
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .bulk-export-dialog select {
+  border-color: #334155;
+  background: #111c2f;
+  color: #e5e7eb;
 }
 
 :root[data-theme="dark"] .model-info-popover strong {

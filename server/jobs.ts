@@ -62,6 +62,7 @@ export interface JobResult {
     audioPath?: string;
   };
   transcript: TranscriptSegment[];
+  playbackCaptions?: TranscriptSegment[];
   originalTranscript?: TranscriptSegment[];
   summary?: KnowledgeSummary;
   processing?: {
@@ -76,6 +77,7 @@ export interface JobResult {
 
 export interface JobRecord {
   id: string;
+  sourceName?: string;
   status: JobStatus;
   progress: number;
   message: string;
@@ -88,10 +90,11 @@ export interface JobRecord {
 const jobStorePath = path.resolve(process.env.JOBS_STORE_PATH || "uploads/jobs.json");
 const jobs = loadPersistedJobs();
 
-export function createJob(message = "任务已创建"): JobRecord {
+export function createJob(message = "任务已创建", sourceName?: string): JobRecord {
   const now = new Date().toISOString();
   const job: JobRecord = {
     id: randomUUID(),
+    sourceName,
     status: "queued",
     progress: 0,
     message,

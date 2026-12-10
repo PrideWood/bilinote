@@ -42,7 +42,7 @@ export async function transcribeAudio(
   }
 
   const duration = await getAudioDuration(audioPath);
-  const chunkSeconds = Math.max(60, Number(process.env.WHISPER_CHUNK_SECONDS || 900));
+  const chunkSeconds = Math.max(60, positiveNumber(process.env.WHISPER_CHUNK_SECONDS, 900));
   if (duration > chunkSeconds * 1.25) {
     return transcribeAudioChunks(audioPath, jobId, {
       whisperBin,
@@ -79,7 +79,7 @@ export async function transcribeAudio(
   const txtPath = `${outputBase}.txt`;
   try {
     const srt = await readFile(srtPath, "utf8");
-    const segments = parseSrt(srt);
+    const segments = cleanWhisperSegments(parseSrt(srt));
     if (segments.length > 0) {
       return segments;
     }
@@ -88,7 +88,7 @@ export async function transcribeAudio(
   }
 
   const text = await readFile(txtPath, "utf8");
-  return parsePlainTranscript(text);
+  return cleanWhisperSegments(parsePlainTranscript(text));
 }
 
 interface ChunkTranscriptionOptions {
@@ -179,7 +179,7 @@ async function transcribeAudioChunks(
     options.onPartial?.([...combined]);
     options.onProgress?.(((index + 1) / chunks.length) * 100);
   }
-  return combined;
+  return cleanWhisperSegments(combined);
 }
 
 async function prepareSequentialAudioChunks(
@@ -193,6 +193,8 @@ async function prepareSequentialAudioChunks(
     await execFileAsync(
       "ffmpeg",
       [
+        "-v",
+        "error",
         "-y",
         "-i",
         audioPath,
@@ -206,7 +208,7 @@ async function prepareSequentialAudioChunks(
         "pcm_s16le",
         path.join(chunkDir, "chunk-%03d.wav")
       ],
-      { signal }
+      { signal, maxBuffer: 4 * 1024 * 1024 }
     );
     chunkPaths = await listAudioChunks(chunkDir);
   }
@@ -368,7 +370,7 @@ async function transcribeSpeechAudio(
     }
     options.onProgress?.(((batchIndex + 1) / batches.length) * 100);
   }
-  return mapped.sort((left, right) => left.start - right.start);
+  return cleanWhisperSegments(mapped.sort((left, right) => left.start - right.start));
 }
 
 async function transcribeAmbiguousWindows(
@@ -379,51 +381,40 @@ async function transcribeAmbiguousWindows(
   options: SpeechTranscriptionOptions,
   onProgress?: (progress: number) => void
 ): Promise<TranscriptSegment[]> {
-  const retried: TranscriptSegment[] = [];
-  for (let index = 0; index < windows.length; index += 1) {
-    const window = windows[index];
-    const label = `${batchLabel}-${String(index).padStart(3, "0")}`;
-    const windowPath = path.join(audioOutputDir, `${workId}.retry-${label}.wav`);
-    await execFileAsync(
-      "ffmpeg",
-      [
-        "-v",
-        "error",
-        "-y",
-        "-ss",
-        ffmpegNumber(window.start),
-        "-t",
-        ffmpegNumber(window.end - window.start),
-        "-i",
-        audioPath,
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        windowPath
-      ],
-      { signal: options.signal, maxBuffer: 4 * 1024 * 1024 }
-    );
-    const outputBase = path.join(transcriptOutputDir, `${workId}.retry-${label}`);
-    await runWhisper(options.whisperBin, options.modelPath, windowPath, options.language, outputBase, {
-      signal: options.signal,
-      onProgress: (progress) => onProgress?.(((index + progress / 100) / windows.length) * 100),
-      subtitleOptimized: true
-    });
-    const segments = await readExistingTranscript(outputBase);
-    retried.push(
-      ...segments.flatMap((segment) => {
-        const start = window.start + Math.max(0, segment.start);
-        const end = Math.min(window.end, window.start + (segment.end ?? segment.start));
-        return end - start >= 0.04
-          ? [{ ...segment, start, end, timestamp: formatTimestamp(start) }]
-          : [];
-      })
-    );
+  if (windows.length === 0) {
+    return [];
   }
-  return retried;
+
+  // A longer separator makes Whisper much less likely to bridge two speech
+  // windows. Retrying all ambiguous windows in one batch also avoids loading a
+  // 1.5 GB model once per sentence-sized window.
+  const separatorSeconds = positiveNumber(process.env.WHISPER_VAD_RETRY_SEPARATOR_SECONDS, 3);
+  const timeline = buildCondensedTimeline(windows, separatorSeconds);
+  const label = `${batchLabel}-ambiguous`;
+  const retryAudioPath = path.join(audioOutputDir, `${workId}.retry-${label}.condensed.wav`);
+  await createCondensedSpeechAudio(
+    audioPath,
+    retryAudioPath,
+    timeline,
+    separatorSeconds,
+    options.signal
+  );
+  const outputBase = path.join(transcriptOutputDir, `${workId}.retry-${label}`);
+  await runWhisper(options.whisperBin, options.modelPath, retryAudioPath, options.language, outputBase, {
+    signal: options.signal,
+    onProgress,
+    subtitleOptimized: true
+  });
+  const rawSegments = await readExistingTranscript(outputBase);
+  const mapping = analyzeCondensedSegments(rawSegments, timeline);
+  return [
+    ...mapping.segments,
+    ...mapCondensedSegmentsWithBestOverlap(
+      rawSegments,
+      timeline,
+      new Set(mapping.ambiguousWindowIndexes)
+    )
+  ].sort((left, right) => left.start - right.start);
 }
 
 async function detectSpeechRanges(
@@ -566,6 +557,33 @@ export function mapCondensedSegments(
   timeline: CondensedSpeechWindow[]
 ): TranscriptSegment[] {
   return analyzeCondensedSegments(segments, timeline).segments;
+}
+
+export function mapCondensedSegmentsWithBestOverlap(
+  segments: TranscriptSegment[],
+  timeline: CondensedSpeechWindow[],
+  includedWindowIndexes = new Set(timeline.map((_, index) => index))
+): TranscriptSegment[] {
+  return segments.flatMap((segment) => {
+    const rawStart = Math.max(0, segment.start);
+    const rawEnd = segment.end ?? rawStart;
+    const overlaps = timeline
+      .map((window, index) => ({
+        window,
+        index,
+        start: Math.max(rawStart, window.processedStart),
+        end: Math.min(rawEnd, window.processedEnd)
+      }))
+      .filter((overlap) => includedWindowIndexes.has(overlap.index) && overlap.end - overlap.start >= 0.04)
+      .sort((left, right) => right.end - right.start - (left.end - left.start));
+    const best = overlaps[0];
+    if (!best || !segment.text.trim()) {
+      return [];
+    }
+    const start = best.window.start + best.start - best.window.processedStart;
+    const end = best.window.start + best.end - best.window.processedStart;
+    return [{ ...segment, start, end, timestamp: formatTimestamp(start), text: segment.text.trim() }];
+  });
 }
 
 function analyzeCondensedSegments(
@@ -756,7 +774,7 @@ export function mergeTranscriptSegments(segments: TranscriptSegment[]): Transcri
   const merged: TranscriptSegment[] = [];
   let current: TranscriptSegment | undefined;
 
-  for (const segment of segments) {
+  for (const segment of segments.flatMap((item) => splitTranscriptSegment(item))) {
     const text = segment.text.trim();
     if (!text) {
       continue;
@@ -774,8 +792,8 @@ export function mergeTranscriptSegments(segments: TranscriptSegment[]): Transcri
     const nextLooksLikeContinuation = startsWithContinuation(text);
     const shouldMerge =
       gap <= 1.8 &&
-      joinedText.length <= 240 &&
-      duration <= 32 &&
+      joinedText.length <= 180 &&
+      duration <= 18 &&
       (!currentHasSentenceEnd || nextLooksLikeContinuation);
 
     if (shouldMerge) {
@@ -796,6 +814,176 @@ export function mergeTranscriptSegments(segments: TranscriptSegment[]): Transcri
   }
 
   return merged;
+}
+
+/**
+ * Removes the characteristic long-window repetitions Whisper emits when it is
+ * asked to decode silence, music, or an incorrectly detected language.
+ */
+export function cleanWhisperSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
+  const ordered = segments
+    .map((segment) => ({ ...segment, text: segment.text.trim() }))
+    .filter((segment) => segment.text)
+    .sort((left, right) => left.start - right.start);
+  const longIdentityCounts = new Map<string, number>();
+
+  for (const segment of ordered) {
+    const duration = (segment.end ?? segment.start) - segment.start;
+    if (duration < 15) {
+      continue;
+    }
+    const identity = normalizeSubtitleIdentity(segment.text);
+    if (identity) {
+      longIdentityCounts.set(identity, (longIdentityCounts.get(identity) ?? 0) + 1);
+    }
+  }
+
+  return ordered.filter((segment) => {
+    if (hasExcessiveTandemRepetition(segment.text)) {
+      return false;
+    }
+    const duration = (segment.end ?? segment.start) - segment.start;
+    const identity = normalizeSubtitleIdentity(segment.text);
+    return duration < 15 || !identity || (longIdentityCounts.get(identity) ?? 0) < 2;
+  });
+}
+
+function hasExcessiveTandemRepetition(text: string): boolean {
+  const compact = text
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+  if (compact.length < 18) {
+    return false;
+  }
+
+  const maxUnitLength = Math.min(64, Math.floor(compact.length / 3));
+  for (let start = 0; start <= compact.length - 18; start += 1) {
+    for (let unitLength = 6; unitLength <= maxUnitLength; unitLength += 1) {
+      if (start + unitLength * 3 > compact.length) {
+        break;
+      }
+      const unit = compact.slice(start, start + unitLength);
+      if (
+        compact.slice(start + unitLength, start + unitLength * 2) === unit &&
+        compact.slice(start + unitLength * 2, start + unitLength * 3) === unit
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function splitTranscriptSegment(segment: TranscriptSegment): TranscriptSegment[] {
+  const text = segment.text.trim();
+  const end = segment.end ?? segment.start;
+  const duration = Math.max(0, end - segment.start);
+  if (!text || (duration <= 18 && text.length <= 180)) {
+    return text ? [{ ...segment, text }] : [];
+  }
+
+  let parts = text
+    .split(/(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z])/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 1) {
+    const targetParts = Math.max(Math.ceil(duration / 18), Math.ceil(text.length / 180));
+    parts = splitTextEvenly(text, targetParts);
+  } else {
+    parts = parts.flatMap((part) =>
+      part.length <= 180 ? [part] : splitTextEvenly(part, Math.ceil(part.length / 180))
+    );
+  }
+  if (parts.length <= 1 || duration <= 0) {
+    return [{ ...segment, text }];
+  }
+
+  const totalWeight = parts.reduce((sum, part) => sum + Math.max(1, part.length), 0);
+  let cursor = segment.start;
+  return parts.map((part, index) => {
+    const partEnd = index === parts.length - 1
+      ? end
+      : cursor + (duration * Math.max(1, part.length)) / totalWeight;
+    const split = {
+      start: cursor,
+      end: partEnd,
+      timestamp: formatTimestamp(cursor),
+      text: part
+    };
+    cursor = partEnd;
+    return split;
+  });
+}
+
+function splitTextEvenly(text: string, requestedParts: number): string[] {
+  const partCount = Math.max(1, Math.min(requestedParts, Math.ceil(text.length / 12)));
+  const parts: string[] = [];
+  let remaining = text.trim();
+  for (let index = 0; index < partCount - 1 && remaining; index += 1) {
+    const remainingParts = partCount - index;
+    const target = Math.round(remaining.length / remainingParts);
+    const radius = Math.max(8, Math.floor(target * 0.35));
+    let splitAt = -1;
+    for (let distance = 0; distance <= radius; distance += 1) {
+      for (const candidate of [target + distance, target - distance]) {
+        if (candidate > 0 && candidate < remaining.length && /[\s,，、:：]/u.test(remaining[candidate])) {
+          splitAt = candidate + 1;
+          break;
+        }
+      }
+      if (splitAt > 0) {
+        break;
+      }
+    }
+    splitAt = splitAt > 0 ? splitAt : target;
+    parts.push(remaining.slice(0, splitAt).trim());
+    remaining = remaining.slice(splitAt).trim();
+  }
+  if (remaining) {
+    parts.push(remaining);
+  }
+  return parts.filter(Boolean);
+}
+
+export function groupSubtitleTranscript(segments: TranscriptSegment[]): TranscriptSegment[] {
+  const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: "sentence" });
+  const grouped: TranscriptSegment[] = [];
+  const ordered = segments
+    .map((cue) => ({ ...cue, text: cue.text.replace(/\s+/gu, " ").trim() }))
+    .filter((cue) => cue.text && Number.isFinite(cue.start))
+    .sort((left, right) => left.start - right.start);
+  for (const [index, cue] of ordered.entries()) {
+    const { text } = cue;
+    const cueEnd = Math.min(cue.end ?? cue.start, ordered[index + 1]?.start ?? Infinity);
+    const duration = Math.max(0, cueEnd - cue.start);
+
+    for (const part of sentenceSegmenter.segment(text)) {
+      // When a source cue contains multiple sentences, there are no measured
+      // times inside it. Estimate those boundaries within the original cue.
+      const start = cue.start + duration * part.index / text.length;
+      const end = cue.end === undefined
+        ? undefined
+        : cue.start + duration * (part.index + part.segment.length) / text.length;
+      const sentence = part.segment.trim();
+      const previous = grouped.at(-1);
+      const gap = previous ? start - (previous.end ?? previous.start) : Infinity;
+      if (previous && part.index === 0 && previous.end !== undefined &&
+          gap >= -0.25 && gap <= 0.8 &&
+          !/[.!?。！？…]["'”’」』）)]*$/u.test(previous.text) &&
+          !/^[-–—]\s/u.test(sentence) &&
+          (end ?? start) - previous.start <= 26 &&
+          previous.text.length + sentence.length <= 320) {
+        const separator = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(previous.text) &&
+          /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(sentence) ? "" : " ";
+        previous.text += separator + sentence;
+        previous.end = Math.max(previous.end, end ?? start);
+      } else {
+        grouped.push({ start, end, timestamp: formatTimestamp(start), text: sentence });
+      }
+    }
+  }
+  return grouped;
 }
 
 export function formatSubtitleSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
@@ -875,6 +1063,18 @@ function wrapSubtitleWords(text: string, lineLimit: number): string[] {
   const lines: string[] = [];
   let current = "";
   for (const word of text.split(/\s+/)) {
+    if (word.length > lineLimit) {
+      if (current) {
+        lines.push(current);
+        current = "";
+      }
+      const chunks = Array.from({ length: Math.ceil(word.length / lineLimit) }, (_, index) =>
+        word.slice(index * lineLimit, (index + 1) * lineLimit)
+      );
+      lines.push(...chunks.slice(0, -1));
+      current = chunks.at(-1) ?? "";
+      continue;
+    }
     const candidate = current ? `${current} ${word}` : word;
     if (candidate.length <= lineLimit || !current) {
       current = candidate;
@@ -1017,7 +1217,7 @@ function formatSrtTimestamp(seconds: number): string {
 }
 
 function endsWithStrongPunctuation(text: string): boolean {
-  return /[。！？!?；;]$/.test(text.trim());
+  return /[。！？!?；;.]$/.test(text.trim());
 }
 
 function startsWithContinuation(text: string): boolean {

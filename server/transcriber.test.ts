@@ -4,8 +4,12 @@ import {
   buildCondensedTimeline,
   buildOverlappingChunkPlan,
   buildSpeechWindows,
+  cleanWhisperSegments,
   formatSubtitleSegments,
+  groupSubtitleTranscript,
   mapCondensedSegments,
+  mapCondensedSegmentsWithBestOverlap,
+  mergeTranscriptSegments,
   parseSubtitleText,
   parseVadSpeechSegments,
   segmentsToSrt
@@ -42,12 +46,48 @@ test("formats long Latin dialogue as two-line subtitle cues", () => {
   }
 });
 
+test("wraps long unbroken subtitle tokens within the line limit", () => {
+  const formatted = formatSubtitleSegments([
+    {
+      start: 0,
+      end: 12,
+      timestamp: "00:00",
+      text: `Visitez https://example.com/${"a".repeat(90)} maintenant`
+    }
+  ]);
+
+  assert.ok(formatted.length > 1);
+  assert.ok(
+    formatted.every((segment) => segment.text.split("\n").every((line) => line.length <= 42))
+  );
+});
+
 test("keeps SRT cue line breaks", () => {
   const srt = segmentsToSrt([
     { start: 0, end: 2, timestamp: "00:00", text: "Première ligne\nDeuxième ligne" }
   ]);
 
   assert.match(srt, /Première ligne\nDeuxième ligne/);
+});
+
+test("groups subtitle continuations without using playback line-width cuts", () => {
+  const original = [
+    { start: 34.79, end: 39.27, timestamp: "00:34", text: "What started as a guttural tribal dialect, seemingly isolated in a small island," },
+    { start: 39.27, end: 44.27, timestamp: "00:39", text: "is now the language of well over a thousand million people around the world." },
+    { start: 71.56, end: 76.36, timestamp: "01:11", text: "the story of the english language is an extraordinary one it has the characteristics" },
+    { start: 76.36, end: 83.72, timestamp: "01:16", text: "of a bold and successful adventure tenacity luck near extinction on more than one occasion" },
+    { start: 83.72, end: 89, timestamp: "01:23", text: "dazzling flexibility and an extraordinary power to absorb" },
+    { start: 94, end: 98, timestamp: "01:34", text: "Today, English circles the globe. It inhabits the air we breathe." }
+  ];
+  const rows = groupSubtitleTranscript(original);
+  assert.deepEqual(rows.map((row) => row.start).slice(0, 3), [34.79, 71.56, 94]);
+  assert.equal(rows[0].text, original.slice(0, 2).map((cue) => cue.text).join(" "));
+  assert.equal(rows[1].text, original.slice(2, 5).map((cue) => cue.text).join(" "));
+  assert.equal(rows[1].end, 89);
+  assert.equal(rows[2].text, "Today, English circles the globe.");
+  assert.equal(rows[3].text, "It inhabits the air we breathe.");
+  assert.equal(rows[3].start, rows[2].end);
+  assert.ok(formatSubtitleSegments(original).length > rows.length);
 });
 
 test("parses VAD centisecond ranges and merges nearby speech only", () => {
@@ -100,6 +140,23 @@ test("never guesses how to split text when a cue crosses speech windows", () => 
   );
 });
 
+test("batch retry maps a still-ambiguous cue to its largest speech overlap", () => {
+  const timeline = buildCondensedTimeline(
+    [
+      { start: 30, end: 32 },
+      { start: 60, end: 64 }
+    ],
+    3
+  );
+  const mapped = mapCondensedSegmentsWithBestOverlap(
+    [{ start: 4.8, end: 7.5, timestamp: "00:04", text: "第二段中的一句话" }],
+    timeline
+  );
+
+  assert.equal(mapped.length, 1);
+  assert.ok(mapped[0].start >= 60 && (mapped[0].end ?? 0) <= 64);
+});
+
 test("overlapping long-audio chunks assign every boundary cue exactly once", () => {
   const plan = buildOverlappingChunkPlan(125, 60, 1.5);
   const ownersAt = (timestamp: number) =>
@@ -131,4 +188,39 @@ test("removes chained duplicate and invalid cues without creating overlaps", () 
   assert.ok(formatted.every((segment) => (segment.end ?? segment.start) > segment.start));
   assert.ok(formatted.every((segment, index) => index === 0 || segment.start >= (formatted[index - 1].end ?? 0)));
   assert.equal(formatted.find((segment) => segment.text === "short hallucination")?.end, 27);
+});
+
+test("removes repeated 30-second Whisper hallucinations", () => {
+  const cleaned = cleanWhisperSegments([
+    { start: 0, end: 29.98, timestamp: "00:00", text: "The End" },
+    { start: 30, end: 59.98, timestamp: "00:30", text: "The End" },
+    {
+      start: 60,
+      end: 89.98,
+      timestamp: "01:00",
+      text: "The United States and the United States and the United States and the United States."
+    },
+    { start: 90, end: 94, timestamp: "01:30", text: "真正的采访从这里开始。" }
+  ]);
+
+  assert.deepEqual(cleaned.map((segment) => segment.text), ["真正的采访从这里开始。"]);
+});
+
+test("splits long transcript cues at sentence boundaries instead of fixed 30-second blocks", () => {
+  const merged = mergeTranscriptSegments([
+    {
+      start: 60,
+      end: 90,
+      timestamp: "01:00",
+      text: "第一句话介绍背景。第二句话说明原因。第三句话给出结论。"
+    }
+  ]);
+
+  assert.deepEqual(merged.map((segment) => segment.text), [
+    "第一句话介绍背景。",
+    "第二句话说明原因。",
+    "第三句话给出结论。"
+  ]);
+  assert.ok(merged.every((segment) => (segment.end ?? segment.start) - segment.start <= 18));
+  assert.ok(merged[1].start > merged[0].start);
 });

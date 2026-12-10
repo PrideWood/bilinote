@@ -68,6 +68,7 @@ interface ProcessingInfo {
 
 interface JobRecord {
   id: string;
+  sourceName?: string;
   status: JobStatus;
   progress: number;
   message: string;
@@ -85,6 +86,7 @@ interface JobRecord {
       audioPath?: string;
     };
     transcript: TranscriptSegment[];
+    playbackCaptions?: TranscriptSegment[];
     originalTranscript?: TranscriptSegment[];
     summary?: KnowledgeSummary;
     processing?: ProcessingInfo;
@@ -93,6 +95,8 @@ interface JobRecord {
 
 interface JobListItem {
   id: string;
+  sourceName?: string;
+  canRetry?: boolean;
   status: JobStatus;
   progress: number;
   message: string;
@@ -251,11 +255,11 @@ const copy = {
     light: "浅色",
     dark: "深色",
     githubPending: "GitHub 仓库待添加",
-    startSubtitle: "粘贴在线视频链接，或上传本地视频，转写完成后会沉淀到下方历史中。",
+    startSubtitle: "粘贴在线视频链接，或一次导入多个本地音视频，任务将依次转写并出现在下方历史中。",
     urlPlaceholder: "粘贴 Bilibili / YouTube / 视频直链",
     transcribe: "转写",
     processing: "处理中...",
-    uploadVideo: "上传本地视频",
+    uploadVideo: "导入音视频（可多选）",
     history: "历史视频",
     searchHistory: "搜索历史视频标题",
     video: "视频",
@@ -269,6 +273,8 @@ const copy = {
     save: "保存",
     cancel: "取消",
     cancelTask: "取消任务",
+    retryTask: "重试任务",
+    retryUnavailable: "原音视频已不可用，无法重试",
     edit: "编辑",
     editTitle: "编辑标题",
     notes: "笔记",
@@ -277,6 +283,18 @@ const copy = {
     exportTxt: "导出 TXT",
     exportSrt: "导出 SRT",
     exportMd: "导出 MD 笔记",
+    exportJob: "导出转录",
+    bulkExport: "批量导出",
+    bulkDelete: "批量删除",
+    selectedCount: "已选",
+    exportFormat: "导出格式",
+    exportSelectedTitle: "导出所选转录",
+    exportSelectedBody: "已完成的任务将打包下载为 ZIP 文件。",
+    exportSingleBody: "选择格式后下载此任务的转录。",
+    deleteSelectedTitle: "删除所选历史记录？",
+    deleteSelectedBody: "这会删除所选任务及其转录、字幕、音频、缓存和笔记结果。此操作无法撤销。",
+    selectPage: "选择本页已完成或失败的任务",
+    selectJob: "选择任务",
     saveObsidian: "保存到 Obsidian",
     saving: "保存中...",
     sideBySide: "独立视频窗口",
@@ -344,11 +362,11 @@ const copy = {
     light: "Light",
     dark: "Dark",
     githubPending: "GitHub repository pending",
-    startSubtitle: "Paste an online video link or upload a local video. Finished notes will appear in history below.",
+    startSubtitle: "Paste an online video link or import multiple local audio/video files. Jobs run in order and appear in history below.",
     urlPlaceholder: "Paste a Bilibili / YouTube / direct video link",
     transcribe: "Transcribe",
     processing: "Processing...",
-    uploadVideo: "Upload local video",
+    uploadVideo: "Import audio/video (multiple)",
     history: "History",
     searchHistory: "Search video titles",
     video: "Video",
@@ -362,6 +380,8 @@ const copy = {
     save: "Save",
     cancel: "Cancel",
     cancelTask: "Cancel job",
+    retryTask: "Retry job",
+    retryUnavailable: "The original media is unavailable",
     edit: "Edit",
     editTitle: "Edit title",
     notes: "Notes",
@@ -370,6 +390,18 @@ const copy = {
     exportTxt: "Export TXT",
     exportSrt: "Export SRT",
     exportMd: "Export Markdown",
+    exportJob: "Export transcript",
+    bulkExport: "Export selected",
+    bulkDelete: "Delete selected",
+    selectedCount: "Selected",
+    exportFormat: "Export format",
+    exportSelectedTitle: "Export selected transcripts",
+    exportSelectedBody: "Completed jobs will download together as a ZIP file.",
+    exportSingleBody: "Choose a format to download this transcript.",
+    deleteSelectedTitle: "Delete selected history?",
+    deleteSelectedBody: "This removes the selected jobs and their transcripts, subtitles, audio, cache, and notes. This cannot be undone.",
+    selectPage: "Select completed or failed jobs on this page",
+    selectJob: "Select job",
     saveObsidian: "Save to Obsidian",
     saving: "Saving...",
     sideBySide: "Standalone video window",
@@ -697,8 +729,29 @@ export default function App() {
     await loadJobs();
   }
 
-  async function handleVideoUpload(file: File | undefined, subtitleFile?: File | null) {
-    if (!file) {
+  async function retryJob(jobId: string) {
+    const response = await fetch(`/api/jobs/${jobId}/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        localTranscriptMode,
+        taskPurpose,
+        speechLanguage,
+        whisperModelPath: selectedWhisperModelPath,
+        apiConfig: buildApiConfigPayload(apiSettings)
+      })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error ?? t("retryTask"));
+    await loadJobs();
+  }
+
+  async function handleVideoUpload(files: File[], subtitleFile?: File | null) {
+    if (files.length === 0) {
+      return;
+    }
+    if (files.length > 1 && (subtitleFile || localTranscriptMode === "subtitle")) {
+      setError(language === "zh" ? "批量导入请先选择“自动字幕优先”或“强制 Whisper”，并清除外挂字幕文件。" : "For multiple files, select Subtitles first or Force Whisper and clear the subtitle file.");
       return;
     }
     setError("");
@@ -706,7 +759,9 @@ export default function App() {
 
     try {
       const formData = new FormData();
-      formData.append("video", file);
+      for (const file of files) {
+        formData.append("video", file);
+      }
       if (subtitleFile) {
         formData.append("subtitle", subtitleFile);
       }
@@ -798,7 +853,7 @@ export default function App() {
       return jobs;
     }
     return jobs.filter((item) =>
-      (item.result?.video.originalName ?? "处理中任务").toLowerCase().includes(keyword)
+      (item.result?.video.originalName ?? item.sourceName ?? "处理中任务").toLowerCase().includes(keyword)
     );
   }, [jobs, query]);
 
@@ -1080,6 +1135,7 @@ export default function App() {
             onOpenJob={openJob}
             onDeleteJob={deleteJob}
             onCancelJob={cancelJob}
+            onRetryJob={retryJob}
             onSubmitOnlineVideo={handleOnlineVideoSubmit}
             onUploadVideo={handleVideoUpload}
             localTranscriptMode={localTranscriptMode}
@@ -1134,6 +1190,7 @@ function HomeView({
   onOpenJob,
   onDeleteJob,
   onCancelJob,
+  onRetryJob,
   onSubmitOnlineVideo,
   onUploadVideo,
   localTranscriptMode,
@@ -1158,8 +1215,9 @@ function HomeView({
   onOpenJob: (id: string) => void;
   onDeleteJob: (id: string) => Promise<void>;
   onCancelJob: (id: string) => Promise<void>;
+  onRetryJob: (id: string) => Promise<void>;
   onSubmitOnlineVideo: (event: FormEvent<HTMLFormElement>) => Promise<void>;
-  onUploadVideo: (file: File | undefined, subtitleFile?: File | null) => Promise<void>;
+  onUploadVideo: (files: File[], subtitleFile?: File | null) => Promise<void>;
   localTranscriptMode: LocalTranscriptMode;
   localSubtitleFile: File | null;
   taskPurpose: TaskPurpose;
@@ -1179,15 +1237,115 @@ function HomeView({
   const [renameError, setRenameError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<JobListItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkExportOpen, setBulkExportOpen] = useState(false);
+  const [singleExportJobId, setSingleExportJobId] = useState("");
+  const [bulkFormat, setBulkFormat] = useState<"srt" | "txt" | "md">("srt");
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [subtitleOptionsOpen, setSubtitleOptionsOpen] = useState(false);
   const [historyPage, setHistoryPage] = useState(1);
   const subtitleInputRef = useRef<HTMLInputElement | null>(null);
   const totalPages = Math.max(1, Math.ceil(jobs.length / historyPageSize));
   const visibleJobs = jobs.slice((historyPage - 1) * historyPageSize, historyPage * historyPageSize);
+  const selectableOnPage = visibleJobs.filter((job) => job.status === "done" || job.status === "failed");
+  const allOnPageSelected = selectableOnPage.length > 0 && selectableOnPage.every((job) => selectedIds.has(job.id));
+  const exportableIds = jobs.filter((job) => selectedIds.has(job.id) && job.status === "done").map((job) => job.id);
 
   useEffect(() => {
     setHistoryPage(1);
+    setSelectedIds(new Set());
   }, [query]);
+
+  useEffect(() => {
+    setSelectedIds((current) => {
+      const available = new Set(jobs.filter((job) => job.status === "done" || job.status === "failed").map((job) => job.id));
+      const next = new Set([...current].filter((id) => available.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [jobs]);
+
+  function toggleSelected(jobId: string) {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(jobId)) next.delete(jobId);
+      else next.add(jobId);
+      return next;
+    });
+  }
+
+  function togglePageSelected() {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const job of selectableOnPage) {
+        if (allOnPageSelected) next.delete(job.id);
+        else next.add(job.id);
+      }
+      return next;
+    });
+  }
+
+  async function deleteSelectedJobs() {
+    setBulkBusy(true);
+    setRenameError("");
+    try {
+      const response = await fetch("/api/jobs/batch-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [...selectedIds] })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error ?? t("bulkDelete"));
+      setSelectedIds(new Set());
+      setBulkDeleteOpen(false);
+      await onReloadJobs();
+    } catch (error) {
+      setRenameError(error instanceof Error ? error.message : t("bulkDelete"));
+      await onReloadJobs();
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function exportSelectedJobs() {
+    setBulkBusy(true);
+    setRenameError("");
+    try {
+      if (singleExportJobId) {
+        const suffix = bulkFormat === "md" ? "notes.md" : `transcript.${bulkFormat}`;
+        const link = document.createElement("a");
+        link.href = `/api/jobs/${singleExportJobId}/${suffix}`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setBulkExportOpen(false);
+        setSingleExportJobId("");
+        return;
+      }
+      const response = await fetch("/api/jobs/batch-export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: exportableIds, format: bulkFormat })
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error ?? t("bulkExport"));
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `bilinote-export-${bulkFormat}.zip`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setBulkExportOpen(false);
+    } catch (error) {
+      setRenameError(error instanceof Error ? error.message : t("bulkExport"));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
 
   useEffect(() => {
     setHistoryPage((page) => Math.min(Math.max(1, page), totalPages));
@@ -1279,11 +1437,12 @@ function HomeView({
         <div className="start-actions">
           <label className={`primary-action upload-action ${submitting ? "busy" : ""}`}>
             <input
-              accept=".mp4,.mov,.mkv,.webm,video/*"
+              accept=".mp4,.mov,.mkv,.webm,.mp3,.m4a,.wav,.flac,.aac,.ogg,video/*,audio/*"
               disabled={submitting}
+              multiple
               type="file"
               onChange={(event) => {
-                void onUploadVideo(event.target.files?.[0], localSubtitleFile);
+                void onUploadVideo(Array.from(event.target.files ?? []), localSubtitleFile);
                 event.currentTarget.value = "";
               }}
             />
@@ -1371,9 +1530,30 @@ function HomeView({
           </div>
         </div>
 
+        {selectedIds.size > 0 && (
+          <div className="history-bulk-bar">
+            <span>{t("selectedCount")} {selectedIds.size}</span>
+            <button className="edit-button" disabled={exportableIds.length === 0} onClick={() => {
+              setSingleExportJobId("");
+              setBulkFormat("srt");
+              setBulkExportOpen(true);
+            }} type="button">{t("bulkExport")}</button>
+            <button className="ghost-button" onClick={() => setBulkDeleteOpen(true)} type="button">{t("bulkDelete")}</button>
+          </div>
+        )}
+
         <div className="history-table">
         <div className="table-head">
-          <span>{t("video")}</span>
+          <span className="history-video-heading">
+            <input
+              aria-label={t("selectPage")}
+              checked={allOnPageSelected}
+              disabled={selectableOnPage.length === 0}
+              onChange={togglePageSelected}
+              type="checkbox"
+            />
+            {t("video")}
+          </span>
           <span>{t("speechModel")}</span>
           <span>{t("createdAt")}</span>
           <span>{t("status")}</span>
@@ -1387,7 +1567,7 @@ function HomeView({
           </div>
         ) : (
           visibleJobs.map((job) => {
-            const title = job.result?.video.originalName ?? t("emptyTitle");
+            const title = job.result?.video.originalName ?? job.sourceName ?? t("emptyTitle");
             const isEditing = editingJobId === job.id;
 
             return (
@@ -1402,13 +1582,23 @@ function HomeView({
               role="button"
               tabIndex={isEditing ? -1 : 0}
               onKeyDown={(event) => {
-                if (!isEditing && (event.key === "Enter" || event.key === " ")) {
+                if (event.target === event.currentTarget && !isEditing && (event.key === "Enter" || event.key === " ")) {
                   event.preventDefault();
                   onOpenJob(job.id);
                 }
               }}
             >
               <span className="item-cell">
+                <input
+                  aria-label={`${t("selectJob")}：${title}`}
+                  checked={selectedIds.has(job.id)}
+                  className="history-select-checkbox"
+                  disabled={job.status !== "done" && job.status !== "failed"}
+                  onChange={() => toggleSelected(job.id)}
+                  onClick={(event) => event.stopPropagation()}
+                  onKeyDown={(event) => event.stopPropagation()}
+                  type="checkbox"
+                />
                 <span className="thumbnail">
                   {job.result?.video.storedPath ? (
                     <video muted preload="metadata" src={`/api/jobs/${job.id}/video`} />
@@ -1496,6 +1686,39 @@ function HomeView({
                 <span>{formatStatus(job.status, language)}{job.status !== "done" ? ` ${job.progress}%` : ""}</span>
               </span>
               <span className="history-actions-cell">
+                {job.status === "done" && (
+                  <button
+                    aria-label={t("exportJob")}
+                    className="export-job-button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setSingleExportJobId(job.id);
+                      setBulkFormat("srt");
+                      setBulkExportOpen(true);
+                    }}
+                    title={t("exportJob")}
+                    type="button"
+                  >
+                    <DownloadIcon />
+                  </button>
+                )}
+                {job.status === "failed" && (
+                  <button
+                    aria-label={job.canRetry ? t("retryTask") : t("retryUnavailable")}
+                    className="retry-job-button"
+                    disabled={!job.canRetry}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void onRetryJob(job.id).catch((err) => {
+                        setRenameError(err instanceof Error ? err.message : t("retryTask"));
+                      });
+                    }}
+                    title={job.canRetry ? t("retryTask") : t("retryUnavailable")}
+                    type="button"
+                  >
+                    ↻
+                  </button>
+                )}
                 {job.status !== "done" && job.status !== "failed" && (
                   <button
                     aria-label={t("cancelTask")}
@@ -1551,6 +1774,42 @@ function HomeView({
           onConfirm={() => void confirmDeleteJob()}
           title={t("deleteConfirmTitle")}
         />
+      )}
+      {bulkDeleteOpen && (
+        <ConfirmDialog
+          body={`${t("deleteSelectedBody")}（${selectedIds.size}）`}
+          cancelLabel={t("cancel")}
+          confirmLabel={bulkBusy ? t("processing") : t("bulkDelete")}
+          disabled={bulkBusy}
+          onCancel={() => setBulkDeleteOpen(false)}
+          onConfirm={() => void deleteSelectedJobs()}
+          title={t("deleteSelectedTitle")}
+        />
+      )}
+      {bulkExportOpen && (
+        <div className="modal-backdrop" role="presentation">
+          <div aria-modal="true" className="confirm-dialog bulk-export-dialog" role="dialog">
+            <h2>{singleExportJobId ? t("exportJob") : t("exportSelectedTitle")}</h2>
+            <p>{singleExportJobId ? t("exportSingleBody") : `${t("exportSelectedBody")}（${exportableIds.length}）`}</p>
+            <label>
+              <span>{t("exportFormat")}</span>
+              <select onChange={(event) => setBulkFormat(event.target.value as "srt" | "txt" | "md")} value={bulkFormat}>
+                <option value="srt">SRT</option>
+                <option value="txt">TXT</option>
+                <option value="md">Markdown</option>
+              </select>
+            </label>
+            <div className="confirm-actions">
+              <button className="ghost-button" disabled={bulkBusy} onClick={() => {
+                setBulkExportOpen(false);
+                setSingleExportJobId("");
+              }} type="button">{t("cancel")}</button>
+              <button className="edit-button" disabled={bulkBusy || (!singleExportJobId && exportableIds.length === 0)} onClick={() => void exportSelectedJobs()} type="button">
+                {bulkBusy ? t("processing") : singleExportJobId ? t("exportJob") : t("bulkExport")}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </section>
   );
@@ -1660,7 +1919,7 @@ function DetailView({
   t: (key: CopyKey) => string;
   language: AppLanguage;
 }) {
-  const title = job?.result?.video.originalName ?? t("emptyTitle");
+  const title = job?.result?.video.originalName ?? job?.sourceName ?? t("emptyTitle");
   const [exportOpen, setExportOpen] = useState(false);
   const [textQuery, setTextQuery] = useState("");
   const [editing, setEditing] = useState(false);
@@ -1674,6 +1933,7 @@ function DetailView({
   const sourceUrl = job?.result?.video.sourceUrl;
   const jobId = job?.id;
   const currentSegment = findCurrentSegment(transcript, playbackTime);
+  const currentCaption = findCurrentSegment(job?.result?.playbackCaptions ?? transcript, playbackTime);
   const isSubtitleJob = job?.result?.processing?.purpose === "subtitles";
   const visibleDetailTabs = isSubtitleJob ? (["转录"] as const) : detailTabs;
 
@@ -1863,7 +2123,7 @@ function DetailView({
               </button>
             )}
           </div>
-          <CurrentCaptionPanel segment={currentSegment} />
+          <CurrentCaptionPanel segment={currentCaption} />
         </section>
 
         <div
@@ -2220,6 +2480,16 @@ function TrashIcon() {
       <path d="M19 6l-1 14H6L5 6" />
       <path d="M10 11v5" />
       <path d="M14 11v5" />
+    </svg>
+  );
+}
+
+function DownloadIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24">
+      <path d="M12 3v12" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M4 18v3h16v-3" />
     </svg>
   );
 }

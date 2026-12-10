@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import dotenv from "dotenv";
 import express from "express";
 import multer from "multer";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { access, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -31,6 +31,7 @@ import {
   type TaskPurpose,
   type TranscriptSegment
 } from "./jobs.js";
+import { enqueueJob, sortBatchFiles } from "./job-queue.js";
 import {
   correctTranscriptSegments,
   summarizeKnowledgeTranscript,
@@ -40,6 +41,7 @@ import {
 import {
   mergeTranscriptSegments,
   formatSubtitleSegments,
+  groupSubtitleTranscript,
   parseSubtitleText,
   parsePlainTranscript,
   segmentsToSrt,
@@ -63,6 +65,8 @@ import {
   transcriptOutputDir,
   videoUploadDir
 } from "./video.js";
+import { createZip } from "./zip.js";
+import { capitalizeSentenceStarts } from "./transcript-text.js";
 
 dotenv.config();
 
@@ -76,6 +80,7 @@ const defaultWhisperModelPath = path.resolve(
 );
 const activeJobControllers = new Map<string, AbortController>();
 const pendingJobFiles = new Map<string, string[]>();
+const lockedForBatchDeletion = new Set<string>();
 
 const whisperModelCandidates = [
   { id: "tiny", filename: "ggml-tiny.bin", label: "Tiny", size: "75 MB", hint: "最快，适合短测试或清晰人声；准确率最低，CPU 也能轻松运行" },
@@ -180,6 +185,8 @@ app.get("/api/jobs", (_req, res) => {
   res.json(
     listJobs().map((job) => ({
       id: job.id,
+      sourceName: job.sourceName,
+      canRetry: canRetryJob(job),
       status: job.status,
       progress: job.progress,
       message: job.message,
@@ -198,37 +205,113 @@ app.get("/api/jobs", (_req, res) => {
   );
 });
 
-app.post("/api/jobs", upload.fields([{ name: "video", maxCount: 1 }, { name: "subtitle", maxCount: 1 }]), async (req, res) => {
+app.post("/api/jobs/batch-delete", async (req, res) => {
+  const ids = parseBatchJobIds(req.body?.ids);
+  if (!ids) return res.status(400).json({ error: "请选择要删除的历史任务（最多 500 项）" });
+  const selected = ids.map((id) => getJob(id));
+  if (selected.some((job) => !job)) return res.status(404).json({ error: "部分任务已不存在，请刷新后重试" });
+  if (selected.some((job) => job!.status !== "done" && job!.status !== "failed")) {
+    return res.status(409).json({ error: "正在处理的任务不能批量删除" });
+  }
+  for (const id of ids) lockedForBatchDeletion.add(id);
+  try {
+    for (const job of selected as JobRecord[]) {
+      await cleanupGeneratedJobFiles(job);
+      deleteJob(job.id);
+    }
+    return res.json({ deleted: ids.length });
+  } catch (error) {
+    return res.status(500).json({ error: error instanceof Error ? error.message : "批量删除失败" });
+  } finally {
+    for (const id of ids) lockedForBatchDeletion.delete(id);
+  }
+});
+
+app.post("/api/jobs/batch-export", (req, res) => {
+  const ids = parseBatchJobIds(req.body?.ids);
+  const format = req.body?.format;
+  if (!ids) return res.status(400).json({ error: "请选择要导出的历史任务（最多 500 项）" });
+  if (format !== "srt" && format !== "txt" && format !== "md") {
+    return res.status(400).json({ error: "不支持的导出格式" });
+  }
+  const selected = ids.map((id) => getJob(id));
+  if (selected.some((job) => job?.status !== "done" || !job.result)) {
+    return res.status(409).json({ error: "只能批量导出已完成的任务" });
+  }
+  const usedNames = new Set<string>();
+  const entries = (selected as JobRecord[]).map((rawJob) => {
+    const job = withCorrectedTranscript(rawJob);
+    const result = job.result!;
+    const baseName = buildDownloadFilename(result.video.originalName, format);
+    let name = baseName;
+    if (usedNames.has(name)) {
+      const extension = path.extname(baseName);
+      name = `${baseName.slice(0, -extension.length)}-${job.id.slice(0, 8)}${extension}`;
+    }
+    usedNames.add(name);
+    const data = format === "srt"
+      ? segmentsToSrt(result.playbackCaptions ?? result.transcript)
+      : format === "txt" ? segmentsToTxt(result.transcript) : buildNotesMarkdown(job);
+    return { name, data };
+  });
+  const archive = createZip(entries);
+  res.setHeader("Content-Type", "application/zip");
+  res.setHeader("Content-Disposition", contentDisposition(`bilinote-export-${format}.zip`));
+  return res.send(archive);
+});
+
+function parseBatchJobIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 500 || value.some((id) => typeof id !== "string")) {
+    return null;
+  }
+  const ids = [...new Set(value as string[])];
+  return ids.every((id) => id.length > 0 && id.length < 100) ? ids : null;
+}
+
+app.post("/api/jobs", upload.fields([{ name: "video", maxCount: 100 }, { name: "subtitle", maxCount: 1 }]), async (req, res) => {
+  let uploadedPaths: string[] = [];
+  let filesHandedOff = false;
   try {
     const files = req.files as { video?: Express.Multer.File[]; subtitle?: Express.Multer.File[] } | undefined;
-    const videoFile = files?.video?.[0];
+    const videoFiles = sortBatchFiles(files?.video ?? []);
     const subtitleFile = files?.subtitle?.[0];
+    uploadedPaths = [...videoFiles.map((file) => file.path), subtitleFile?.path].filter(
+      (filePath): filePath is string => Boolean(filePath)
+    );
     const manualTranscript = String(req.body?.manualTranscript ?? "").trim();
-    if (!videoFile && !manualTranscript && !subtitleFile) {
+    if (videoFiles.length === 0 && !manualTranscript && !subtitleFile) {
       return res.status(400).json({ error: "请上传视频文件或粘贴 transcript" });
     }
 
-    if (videoFile && !isSupportedVideo(videoFile.originalname)) {
-      return res.status(400).json({ error: "暂只支持 mp4、mov、mkv、webm 视频文件" });
+    if (videoFiles.some((file) => !isSupportedVideo(file.originalname))) {
+      await cleanupUploadedPaths(uploadedPaths);
+      return res.status(400).json({ error: "存在不支持的音视频文件" });
+    }
+
+    if (videoFiles.length > 1 && (subtitleFile || manualTranscript)) {
+      await cleanupUploadedPaths(uploadedPaths);
+      return res.status(400).json({ error: "批量上传不能共用一个字幕文件或手动 transcript" });
     }
 
     if (subtitleFile && !isSupportedSubtitle(subtitleFile.originalname)) {
+      await cleanupUploadedPaths(uploadedPaths);
       return res.status(400).json({ error: "暂只支持 srt、vtt 字幕文件" });
     }
 
-    const job = createJob("任务已加入队列");
-    const controller = new AbortController();
-    activeJobControllers.set(job.id, controller);
-    pendingJobFiles.set(
-      job.id,
-      [videoFile?.path, subtitleFile?.path].filter((filePath): filePath is string => Boolean(filePath))
-    );
-    res.json({ jobId: job.id, status: job.status });
+    const inputs = videoFiles.length ? videoFiles : [undefined];
+    const jobs = inputs.map((file) => {
+      const job = createJob("任务已加入队列", file ? normalizeUploadFilename(file.originalname) : undefined);
+      const controller = new AbortController();
+      activeJobControllers.set(job.id, controller);
+      pendingJobFiles.set(job.id, [file?.path, subtitleFile?.path].filter((value): value is string => Boolean(value)));
+      return { job, controller, file };
+    });
+    filesHandedOff = true;
+    res.json({ jobId: jobs[0].job.id, jobIds: jobs.map(({ job }) => job.id), status: jobs[0].job.status });
 
-    void processLocalVideoJob(
-      job.id,
-      {
-        file: videoFile,
+    for (const { job, controller, file } of jobs) {
+      scheduleJob(job.id, controller, (signal) => processLocalVideoJob(job.id, {
+        file,
         subtitleFile,
         manualTranscript,
         localTranscriptMode: normalizeLocalTranscriptMode(String(req.body?.localTranscriptMode ?? "")),
@@ -237,13 +320,12 @@ app.post("/api/jobs", upload.fields([{ name: "video", maxCount: 1 }, { name: "su
         whisperModelPath: String(req.body?.whisperModelPath ?? "").trim(),
         apiConfig: parseClientApiConfig(req.body?.apiConfig),
         notes: String(req.body?.notes ?? "").trim()
-      },
-      controller.signal
-    ).finally(() => {
-      activeJobControllers.delete(job.id);
-      pendingJobFiles.delete(job.id);
-    });
+      }, signal));
+    }
   } catch (error) {
+    if (!filesHandedOff) {
+      await cleanupUploadedPaths(uploadedPaths);
+    }
     const message = error instanceof Error ? error.message : "创建任务失败";
     res.status(500).json({ error: message });
   }
@@ -266,7 +348,7 @@ app.post("/api/jobs/url", async (req, res) => {
     activeJobControllers.set(job.id, controller);
     res.json({ jobId: job.id, status: job.status });
 
-    void processOnlineVideoJob(
+    scheduleJob(job.id, controller, (signal) => processOnlineVideoJob(
       job.id,
       {
         url: parsedUrl.toString(),
@@ -276,11 +358,8 @@ app.post("/api/jobs/url", async (req, res) => {
         apiConfig: parseClientApiConfig(req.body?.apiConfig),
         notes: String(req.body?.notes ?? "").trim()
       },
-      controller.signal
-    ).finally(() => {
-      activeJobControllers.delete(job.id);
-      pendingJobFiles.delete(job.id);
-    });
+      signal
+    ));
   } catch (error) {
     const message = error instanceof Error ? error.message : "创建任务失败";
     res.status(500).json({ error: message });
@@ -292,10 +371,93 @@ app.get("/api/jobs/:jobId", (req, res) => {
   if (!job) {
     return res.status(404).json({ error: "任务不存在" });
   }
-  return res.json(job);
+  return res.json(withCorrectedTranscript(job));
 });
 
-app.post("/api/jobs/:jobId/cancel", (req, res) => {
+function withCorrectedTranscript(job: JobRecord): JobRecord {
+  if (!job.result) return job;
+  return {
+    ...job,
+    result: {
+      ...job.result,
+      transcript: capitalizeSentenceStarts(job.result.transcript),
+      playbackCaptions: job.result.playbackCaptions
+        ? capitalizeSentenceStarts(job.result.playbackCaptions) : undefined
+    }
+  };
+}
+
+app.post("/api/jobs/:jobId/retry", (req, res) => {
+  const job = getJob(req.params.jobId);
+  if (!job) return res.status(404).json({ error: "任务不存在" });
+  if (lockedForBatchDeletion.has(job.id)) return res.status(409).json({ error: "任务正在删除，无法重试" });
+  if (job.status !== "failed") return res.status(409).json({ error: "只有失败的任务可以重试" });
+  if (!canRetryJob(job)) return res.status(409).json({ error: "原音视频文件或链接不可用，无法重试" });
+
+  const video = job.result!.video;
+  const controller = new AbortController();
+  const processing = job.result?.processing;
+  const taskPurpose = processing?.purpose ?? normalizeTaskPurpose(String(req.body?.taskPurpose ?? ""));
+  const speechLanguage = processing?.speechLanguage ?? normalizeSpeechLanguage(String(req.body?.speechLanguage ?? ""));
+  const whisperModelPath = String(req.body?.whisperModelPath ?? processing?.whisperModel ?? "").trim();
+  const apiConfig = parseClientApiConfig(req.body?.apiConfig);
+  const sourceName = job.sourceName ?? video.originalName;
+  const storedPath = video.storedPath;
+
+  activeJobControllers.set(job.id, controller);
+  updateJob(job.id, { status: "queued", progress: 0, message: "重试任务已加入队列", error: null, sourceName });
+  res.json({ jobId: job.id, status: "queued" });
+
+  scheduleJob(job.id, controller, async (signal) => {
+    if (storedPath) {
+      if (!existsSync(storedPath)) throw new Error("原音视频文件已删除，无法重试");
+      const file = { path: storedPath, originalname: video.originalName } as Express.Multer.File;
+      const subtitleFile = video.subtitlePath && existsSync(video.subtitlePath)
+        ? { path: video.subtitlePath, originalname: path.basename(video.subtitlePath) } as Express.Multer.File
+        : undefined;
+      await processLocalVideoJob(job.id, {
+        file,
+        subtitleFile,
+        manualTranscript: "",
+        localTranscriptMode: normalizeLocalTranscriptMode(String(req.body?.localTranscriptMode ?? "")),
+        taskPurpose,
+        speechLanguage,
+        whisperModelPath,
+        apiConfig,
+        notes: ""
+      }, signal);
+    } else if (video.sourceUrl) {
+      await processOnlineVideoJob(job.id, {
+        url: video.sourceUrl,
+        taskPurpose,
+        speechLanguage,
+        whisperModelPath,
+        apiConfig,
+        notes: ""
+      }, signal);
+    }
+  });
+});
+
+function scheduleJob(jobId: string, controller: AbortController, run: (signal: AbortSignal) => Promise<void>) {
+  void enqueueJob(async () => {
+    if (controller.signal.aborted || !getJob(jobId)) return;
+    await run(controller.signal);
+  })
+    .catch((error) => failUnhandledBackgroundJob(jobId, error))
+    .finally(() => {
+      if (activeJobControllers.get(jobId) === controller) activeJobControllers.delete(jobId);
+      pendingJobFiles.delete(jobId);
+    });
+}
+
+function canRetryJob(job: JobRecord): boolean {
+  if (job.status !== "failed") return false;
+  const video = job.result?.video;
+  return Boolean(video?.sourceUrl || (video?.storedPath && existsSync(video.storedPath)));
+}
+
+app.post("/api/jobs/:jobId/cancel", async (req, res) => {
   const job = getJob(req.params.jobId);
   if (!job) {
     return res.status(404).json({ error: "任务不存在" });
@@ -306,6 +468,10 @@ app.post("/api/jobs/:jobId/cancel", (req, res) => {
   }
   controller.abort();
   activeJobControllers.delete(job.id);
+  if (job.status === "queued") {
+    await cleanupUploadedPaths(pendingJobFiles.get(job.id) ?? []);
+    pendingJobFiles.delete(job.id);
+  }
   return res.json(
     updateJob(job.id, {
       status: "failed",
@@ -368,26 +534,53 @@ app.patch("/api/jobs/:jobId/transcript", (req, res) => {
     return res.status(400).json({ error: "请提供 segments 数组" });
   }
 
-  const transcript = job.result.transcript.map((segment, index) => {
+  const transcript = capitalizeSentenceStarts(job.result.transcript.map((segment, index) => {
     const patch = segments[index];
     return {
       ...segment,
       text: typeof patch?.text === "string" ? patch.text.trim() : segment.text
     };
-  });
+  }));
 
   const updated = updateJob(job.id, {
     result: {
       ...job.result,
-      transcript
+      transcript,
+      playbackCaptions: job.result.playbackCaptions && formatSubtitleSegments(transcript)
     }
   });
 
   return res.json(updated);
 });
 
-app.get("/api/jobs/:jobId/transcript.txt", (req, res) => {
+app.post("/api/jobs/:jobId/regroup-subtitles", (req, res) => {
   const job = getJob(req.params.jobId);
+  if (!job?.result) {
+    return res.status(404).json({ error: "任务结果不存在" });
+  }
+  const { result } = job;
+  if (job.status !== "done" || result.processing?.purpose !== "subtitles" || !result.originalTranscript?.length) {
+    return res.status(409).json({ error: "任务需要已完成的原始字幕才能重新分段" });
+  }
+  if (result.playbackCaptions) {
+    return res.json(job);
+  }
+  // A legacy job may contain user edits. Only rebuild an unedited transcript.
+  const playbackCaptions = formatSubtitleSegments(result.originalTranscript);
+  if (playbackCaptions.length !== result.transcript.length || playbackCaptions.some((cue, index) => {
+    const saved = result.transcript[index];
+    return cue.text !== saved.text || cue.start !== saved.start || cue.end !== saved.end;
+  })) {
+    return res.status(409).json({ error: "字幕与原始结果不同，重新分段可能覆盖已有编辑" });
+  }
+  return res.json(updateJob(job.id, {
+    result: { ...result, transcript: capitalizeSentenceStarts(groupSubtitleTranscript(result.originalTranscript)), playbackCaptions: capitalizeSentenceStarts(playbackCaptions) }
+  }));
+});
+
+app.get("/api/jobs/:jobId/transcript.txt", (req, res) => {
+  const rawJob = getJob(req.params.jobId);
+  const job = rawJob && withCorrectedTranscript(rawJob);
   if (!job?.result) {
     return res.status(404).json({ error: "任务结果不存在" });
   }
@@ -398,18 +591,20 @@ app.get("/api/jobs/:jobId/transcript.txt", (req, res) => {
 });
 
 app.get("/api/jobs/:jobId/transcript.srt", (req, res) => {
-  const job = getJob(req.params.jobId);
+  const rawJob = getJob(req.params.jobId);
+  const job = rawJob && withCorrectedTranscript(rawJob);
   if (!job?.result) {
     return res.status(404).json({ error: "任务结果不存在" });
   }
   const filename = buildDownloadFilename(job.result.video.originalName, "srt");
   res.setHeader("Content-Type", "application/x-subrip; charset=utf-8");
   res.setHeader("Content-Disposition", contentDisposition(filename));
-  return res.send(segmentsToSrt(job.result.transcript));
+  return res.send(segmentsToSrt(job.result.playbackCaptions ?? job.result.transcript));
 });
 
 app.get("/api/jobs/:jobId/notes.md", (req, res) => {
-  const job = getJob(req.params.jobId);
+  const rawJob = getJob(req.params.jobId);
+  const job = rawJob && withCorrectedTranscript(rawJob);
   if (!job?.result) {
     return res.status(404).json({ error: "任务结果不存在" });
   }
@@ -422,7 +617,8 @@ app.get("/api/jobs/:jobId/notes.md", (req, res) => {
 
 app.post("/api/jobs/:jobId/save-obsidian", async (req, res) => {
   try {
-    const job = getJob(req.params.jobId);
+    const rawJob = getJob(req.params.jobId);
+    const job = rawJob && withCorrectedTranscript(rawJob);
     if (!job?.result) {
       return res.status(404).json({ error: "任务结果不存在" });
     }
@@ -563,9 +759,10 @@ async function processLocalVideoJob(
   let videoHash: string | undefined;
   let latestOriginalTranscript: TranscriptSegment[] = [];
   let latestTranscript: TranscriptSegment[] = [];
-  const whisperModelPath = await resolveWhisperModelPath(input.whisperModelPath);
+  let whisperModelPath: string | undefined;
 
   try {
+    whisperModelPath = await resolveWhisperModelPath(input.whisperModelPath);
     throwIfAborted(signal);
     let originalTranscript = parsePlainTranscript(input.manualTranscript);
     let transcriptSource: "manual" | "subtitle" | "whisper" | "cache" =
@@ -591,6 +788,7 @@ async function processLocalVideoJob(
             },
             originalTranscript: cached.originalTranscript,
             transcript: cached.transcript,
+            playbackCaptions: cached.playbackCaptions,
             summary: cached.summary,
             processing: cached.processing ?? {
               transcriptSource: "cache",
@@ -647,11 +845,11 @@ async function processLocalVideoJob(
           modelPath: whisperModelPath,
           signal,
           language: input.speechLanguage,
-          speechDetection: input.taskPurpose === "subtitles",
+          speechDetection: true,
           onProgress: reportProgress,
           onPartial: (segments) => {
             latestOriginalTranscript = segments;
-            latestTranscript = input.taskPurpose === "subtitles" ? formatSubtitleSegments(segments) : mergeTranscriptSegments(segments);
+            latestTranscript = input.taskPurpose === "subtitles" ? groupSubtitleTranscript(segments) : mergeTranscriptSegments(segments);
             updateJob(jobId, {
               result: buildLocalPartialResult({
                 originalName,
@@ -678,8 +876,9 @@ async function processLocalVideoJob(
       throw new Error("未获得 transcript，请检查视频音频或粘贴 transcript 后重试。");
     }
 
+    originalTranscript = capitalizeSentenceStarts(originalTranscript);
     latestOriginalTranscript = originalTranscript;
-    let transcript = input.taskPurpose === "subtitles" ? formatSubtitleSegments(originalTranscript) : mergeTranscriptSegments(originalTranscript);
+    let transcript = input.taskPurpose === "subtitles" ? groupSubtitleTranscript(originalTranscript) : mergeTranscriptSegments(originalTranscript);
     latestTranscript = transcript;
 
     if (input.taskPurpose === "subtitles") {
@@ -692,6 +891,7 @@ async function processLocalVideoJob(
         },
         originalTranscript,
         transcript,
+        playbackCaptions: formatSubtitleSegments(originalTranscript),
         processing: {
           transcriptSource,
           label: transcriptSource === "subtitle" ? "本地字幕" : transcriptSource === "manual" ? "手动 transcript" : "影视字幕转写",
@@ -706,6 +906,7 @@ async function processLocalVideoJob(
         await writeProcessedVideoCache(videoHash, {
           originalTranscript,
           transcript,
+          playbackCaptions: result.playbackCaptions,
           processing: result.processing
         });
       }
@@ -851,13 +1052,15 @@ async function processOnlineVideoJob(
   },
   signal: AbortSignal
 ) {
-  const metadata = await resolveOnlineVideoMetadata(input.url);
+  let metadata: OnlineVideoMetadata = { title: onlineFilenameFromUrl(input.url) };
   let audioPath: string | undefined;
   let latestOriginalTranscript: TranscriptSegment[] = [];
   let latestTranscript: TranscriptSegment[] = [];
-  const whisperModelPath = await resolveWhisperModelPath(input.whisperModelPath);
+  let whisperModelPath: string | undefined;
 
   try {
+    metadata = await resolveOnlineVideoMetadata(input.url);
+    whisperModelPath = await resolveWhisperModelPath(input.whisperModelPath);
     throwIfAborted(signal);
     updateJob(jobId, {
       status: "transcribing",
@@ -894,7 +1097,7 @@ async function processOnlineVideoJob(
         modelPath: whisperModelPath,
         signal,
         language: input.speechLanguage,
-        speechDetection: input.taskPurpose === "subtitles",
+        speechDetection: true,
         onProgress: createWhisperProgressReporter(
           jobId,
           45,
@@ -903,7 +1106,7 @@ async function processOnlineVideoJob(
         ),
         onPartial: (segments) => {
           latestOriginalTranscript = segments;
-          latestTranscript = input.taskPurpose === "subtitles" ? formatSubtitleSegments(segments) : mergeTranscriptSegments(segments);
+          latestTranscript = input.taskPurpose === "subtitles" ? groupSubtitleTranscript(segments) : mergeTranscriptSegments(segments);
           const current = getJob(jobId);
           updateJob(jobId, {
             result: {
@@ -916,6 +1119,7 @@ async function processOnlineVideoJob(
               },
               originalTranscript: latestOriginalTranscript,
               transcript: latestTranscript,
+              playbackCaptions: input.taskPurpose === "subtitles" ? formatSubtitleSegments(segments) : undefined,
               processing: current?.result?.processing ?? {
                 transcriptSource: "whisper",
                 label: input.taskPurpose === "subtitles" ? "影视字幕转写" : "本地 Whisper 转写",
@@ -934,8 +1138,9 @@ async function processOnlineVideoJob(
       throw new Error("未获得 transcript，请检查该在线视频是否包含可读取音轨。");
     }
 
+    originalTranscript = capitalizeSentenceStarts(originalTranscript);
     latestOriginalTranscript = originalTranscript;
-    let transcript = input.taskPurpose === "subtitles" ? formatSubtitleSegments(originalTranscript) : mergeTranscriptSegments(originalTranscript);
+    let transcript = input.taskPurpose === "subtitles" ? groupSubtitleTranscript(originalTranscript) : mergeTranscriptSegments(originalTranscript);
     latestTranscript = transcript;
 
     if (input.taskPurpose === "subtitles") {
@@ -953,6 +1158,7 @@ async function processOnlineVideoJob(
           },
           originalTranscript,
           transcript,
+          playbackCaptions: formatSubtitleSegments(originalTranscript),
           processing: {
             transcriptSource,
             label: transcriptSource === "subtitle" ? "在线视频字幕" : "影视字幕转写",
@@ -1289,6 +1495,7 @@ function yamlString(value: string): string {
 interface ProcessedVideoCache {
   originalTranscript: TranscriptSegment[];
   transcript: TranscriptSegment[];
+  playbackCaptions?: TranscriptSegment[];
   summary?: Awaited<ReturnType<typeof summarizeKnowledgeTranscript>>;
   processing?: JobResult["processing"];
 }
@@ -1398,6 +1605,23 @@ async function cleanupGeneratedJobFiles(job: JobRecord) {
   pendingJobFiles.delete(job.id);
 }
 
+async function cleanupUploadedPaths(filePaths: string[]) {
+  await Promise.allSettled(filePaths.map((filePath) => safeRemove(filePath)));
+}
+
+function failUnhandledBackgroundJob(jobId: string, error: unknown) {
+  const job = getJob(jobId);
+  if (!job || job.status === "done" || job.status === "failed") {
+    return;
+  }
+  updateJob(jobId, {
+    status: "failed",
+    progress: 100,
+    message: "处理失败",
+    error: error instanceof Error ? error.message : "后台任务意外终止"
+  });
+}
+
 async function safeRemove(filePath: string) {
   const resolved = path.resolve(filePath);
   const allowedRoots = [path.resolve(videoUploadDir), audioOutputDir, transcriptOutputDir, subtitleOutputDir, processedCacheDir];
@@ -1450,34 +1674,34 @@ async function buildProcessingCacheKey(
   const settingsHash = createHash("sha256")
     .update(
       JSON.stringify({
-        version: 4,
+        version: 5,
         videoHash,
         purpose: input.taskPurpose,
+        subtitleLayoutVersion: input.taskPurpose === "subtitles" ? 1 : undefined,
         language: input.speechLanguage,
         model: modelFingerprint,
         transcriptMode: input.localTranscriptMode,
         notes: input.notes,
         summaryProvider: input.apiConfig?.provider,
+        summaryBaseUrl: input.apiConfig?.baseURL,
         summaryModel: input.apiConfig?.model,
-        subtitlePipeline:
-          input.taskPurpose === "subtitles"
-            ? {
-                version: 2,
-                vadModel: vadModelFingerprint,
-                vadThreshold: process.env.WHISPER_VAD_THRESHOLD || "0.4",
-                vadMinSpeechMs: process.env.WHISPER_VAD_MIN_SPEECH_MS || "120",
-                vadMinSilenceMs: process.env.WHISPER_VAD_MIN_SILENCE_MS || "350",
-                vadMaxSpeechSeconds: process.env.WHISPER_VAD_MAX_SPEECH_SECONDS || "30",
-                vadSpeechPadMs: process.env.WHISPER_VAD_SPEECH_PAD_MS || "250",
-                vadSamplesOverlap: process.env.WHISPER_VAD_SAMPLES_OVERLAP || "0.1",
-                vadMergeGapSeconds: process.env.WHISPER_VAD_MERGE_GAP_SECONDS || "0.8",
-                vadMaxWindowSeconds: process.env.WHISPER_VAD_MAX_WINDOW_SECONDS || "30",
-                vadSeparatorSeconds: process.env.WHISPER_VAD_SEPARATOR_SECONDS || "1.5",
-                vadWindowsPerBatch: process.env.WHISPER_VAD_WINDOWS_PER_BATCH || "64",
-                chunkOverlapSeconds: process.env.WHISPER_SUBTITLE_CHUNK_OVERLAP_SECONDS || "1.5",
-                chunkSeconds: process.env.WHISPER_CHUNK_SECONDS || "900"
-              }
-            : undefined
+        whisperPipeline: {
+          version: 4,
+          vadModel: vadModelFingerprint,
+          vadThreshold: process.env.WHISPER_VAD_THRESHOLD || "0.4",
+          vadMinSpeechMs: process.env.WHISPER_VAD_MIN_SPEECH_MS || "120",
+          vadMinSilenceMs: process.env.WHISPER_VAD_MIN_SILENCE_MS || "350",
+          vadMaxSpeechSeconds: process.env.WHISPER_VAD_MAX_SPEECH_SECONDS || "30",
+          vadSpeechPadMs: process.env.WHISPER_VAD_SPEECH_PAD_MS || "250",
+          vadSamplesOverlap: process.env.WHISPER_VAD_SAMPLES_OVERLAP || "0.1",
+          vadMergeGapSeconds: process.env.WHISPER_VAD_MERGE_GAP_SECONDS || "0.8",
+          vadMaxWindowSeconds: process.env.WHISPER_VAD_MAX_WINDOW_SECONDS || "30",
+          vadSeparatorSeconds: process.env.WHISPER_VAD_SEPARATOR_SECONDS || "1.5",
+          vadRetrySeparatorSeconds: process.env.WHISPER_VAD_RETRY_SEPARATOR_SECONDS || "3",
+          vadWindowsPerBatch: process.env.WHISPER_VAD_WINDOWS_PER_BATCH || "64",
+          chunkOverlapSeconds: process.env.WHISPER_SUBTITLE_CHUNK_OVERLAP_SECONDS || "1.5",
+          chunkSeconds: process.env.WHISPER_CHUNK_SECONDS || "900"
+        }
       })
     )
     .digest("hex");
@@ -1505,7 +1729,8 @@ function createWhisperProgressReporter(
     if (progress < lastProgress + 2 && progress < end) {
       return;
     }
-    if (!getJob(jobId)) {
+    const job = getJob(jobId);
+    if (!job || job.status === "done" || job.status === "failed") {
       return;
     }
     lastProgress = progress;
@@ -1533,6 +1758,7 @@ function buildLocalPartialResult(input: {
     },
     originalTranscript: input.originalTranscript,
     transcript: input.transcript,
+    playbackCaptions: input.purpose === "subtitles" ? formatSubtitleSegments(input.originalTranscript) : undefined,
     processing: {
       transcriptSource: "whisper",
       label: input.purpose === "subtitles" ? "影视字幕转写" : "本地 Whisper 转写",

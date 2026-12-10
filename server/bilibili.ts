@@ -121,7 +121,6 @@ interface SubtitleCandidate {
 }
 
 const BVID_PATTERN = /BV[0-9A-Za-z]{10}/;
-const AV_PATTERN = /(?:^|\/|av)(?:av)?(\d{2,})/i;
 const EP_PATTERN = /ep(\d+)/i;
 const SS_PATTERN = /ss(\d+)/i;
 
