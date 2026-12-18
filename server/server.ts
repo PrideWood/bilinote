@@ -1,7 +1,7 @@
+import "dotenv/config";
 import cors from "cors";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import dotenv from "dotenv";
 import express from "express";
 import multer from "multer";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
@@ -19,6 +19,7 @@ import {
   transcriptToText
 } from "./bilibili.js";
 import {
+  canCheckHistory,
   createJob,
   deleteJob,
   failInterruptedJobs,
@@ -63,12 +64,12 @@ import {
   processedCacheDir,
   subtitleOutputDir,
   transcriptOutputDir,
+  uploadRoot,
   videoUploadDir
 } from "./video.js";
 import { createZip } from "./zip.js";
 import { capitalizeSentenceStarts } from "./transcript-text.js";
-
-dotenv.config();
+import { storageManager } from "./storage-routes.js";
 
 const execFileAsync = promisify(execFile);
 const app = express();
@@ -81,6 +82,7 @@ const defaultWhisperModelPath = path.resolve(
 const activeJobControllers = new Map<string, AbortController>();
 const pendingJobFiles = new Map<string, string[]>();
 const lockedForBatchDeletion = new Set<string>();
+const streamingJobs = new Map<express.Response, string>();
 
 const whisperModelCandidates = [
   { id: "tiny", filename: "ggml-tiny.bin", label: "Tiny", size: "75 MB", hint: "最快，适合短测试或清晰人声；准确率最低，CPU 也能轻松运行" },
@@ -109,6 +111,16 @@ const upload = multer({
   }
 });
 
+let uploadsInProgress = 0;
+const storage = storageManager(uploadRoot, () => ({
+  jobs: listJobs(),
+  busy: new Set([...activeJobControllers.keys(), ...lockedForBatchDeletion, ...streamingJobs.values()]),
+  pending: new Set([...pendingJobFiles.values()].flat().map(file => path.resolve(file))),
+  uploading: uploadsInProgress > 0,
+  historyValid: canCheckHistory()
+}));
+
+app.use("/api/storage", express.json({ limit: "4kb" }), storage.router);
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
@@ -181,6 +193,18 @@ app.post("/api/whisper-models/install", async (req, res) => {
   }
 });
 
+// Derive availability without rewriting job history or resetting retention
+// when only an intermediate audio file was removed.
+function availableVideo(video: JobResult["video"]) {
+  const mediaCleaned = Boolean(video.storedPath && !existsSync(video.storedPath));
+  return {
+    ...video,
+    storedPath: mediaCleaned ? undefined : video.storedPath,
+    audioPath: video.audioPath && existsSync(video.audioPath) ? video.audioPath : undefined,
+    mediaCleaned
+  };
+}
+
 app.get("/api/jobs", (_req, res) => {
   res.json(
     listJobs().map((job) => ({
@@ -195,7 +219,7 @@ app.get("/api/jobs", (_req, res) => {
       error: job.error,
       result: job.result
         ? {
-            video: job.result.video,
+            video: availableVideo(job.result.video),
             transcriptCount: job.result.transcript.length,
             duration: estimateDuration(job.result.transcript),
             processing: job.result.processing
@@ -268,7 +292,11 @@ function parseBatchJobIds(value: unknown): string[] | null {
   return ids.every((id) => id.length > 0 && id.length < 100) ? ids : null;
 }
 
-app.post("/api/jobs", upload.fields([{ name: "video", maxCount: 100 }, { name: "subtitle", maxCount: 1 }]), async (req, res) => {
+app.post("/api/jobs", (_req, res, next) => {
+  uploadsInProgress++;
+  res.once("close", () => { uploadsInProgress--; });
+  next();
+}, upload.fields([{ name: "video", maxCount: 100 }, { name: "subtitle", maxCount: 1 }]), async (req, res) => {
   let uploadedPaths: string[] = [];
   let filesHandedOff = false;
   try {
@@ -380,6 +408,7 @@ function withCorrectedTranscript(job: JobRecord): JobRecord {
     ...job,
     result: {
       ...job.result,
+      video: availableVideo(job.result.video),
       transcript: capitalizeSentenceStarts(job.result.transcript),
       playbackCaptions: job.result.playbackCaptions
         ? capitalizeSentenceStarts(job.result.playbackCaptions) : undefined
@@ -520,7 +549,7 @@ app.patch("/api/jobs/:jobId/title", (req, res) => {
     }
   });
 
-  return res.json(updated);
+  return res.json(withCorrectedTranscript(updated));
 });
 
 app.patch("/api/jobs/:jobId/transcript", (req, res) => {
@@ -550,7 +579,7 @@ app.patch("/api/jobs/:jobId/transcript", (req, res) => {
     }
   });
 
-  return res.json(updated);
+  return res.json(withCorrectedTranscript(updated));
 });
 
 app.post("/api/jobs/:jobId/regroup-subtitles", (req, res) => {
@@ -563,7 +592,7 @@ app.post("/api/jobs/:jobId/regroup-subtitles", (req, res) => {
     return res.status(409).json({ error: "任务需要已完成的原始字幕才能重新分段" });
   }
   if (result.playbackCaptions) {
-    return res.json(job);
+    return res.json(withCorrectedTranscript(job));
   }
   // A legacy job may contain user edits. Only rebuild an unedited transcript.
   const playbackCaptions = formatSubtitleSegments(result.originalTranscript);
@@ -573,9 +602,9 @@ app.post("/api/jobs/:jobId/regroup-subtitles", (req, res) => {
   })) {
     return res.status(409).json({ error: "字幕与原始结果不同，重新分段可能覆盖已有编辑" });
   }
-  return res.json(updateJob(job.id, {
+  return res.json(withCorrectedTranscript(updateJob(job.id, {
     result: { ...result, transcript: capitalizeSentenceStarts(groupSubtitleTranscript(result.originalTranscript)), playbackCaptions: capitalizeSentenceStarts(playbackCaptions) }
-  }));
+  })));
 });
 
 app.get("/api/jobs/:jobId/transcript.txt", (req, res) => {
@@ -650,6 +679,8 @@ app.get("/api/jobs/:jobId/video", async (req, res) => {
     return res.status(404).json({ error: "视频文件不存在" });
   }
 
+  streamingJobs.set(res, job.id);
+  res.once("close", () => streamingJobs.delete(res));
   try {
     const info = await stat(videoPath);
     const contentType = videoContentType(videoPath);
@@ -734,6 +765,7 @@ app.post("/api/summarize", async (req, res) => {
 });
 
 app.listen(port, () => {
+  storage.start();
   console.log(`BiliNote AI server listening on http://localhost:${port}`);
 });
 

@@ -1,3 +1,4 @@
+import { StorageDialog } from "./StorageDialog";
 import {
   type CSSProperties,
   type FormEvent,
@@ -82,6 +83,7 @@ interface JobRecord {
       playbackUrl?: string;
       embedUrl?: string;
       storedPath?: string;
+      mediaCleaned?: boolean;
       subtitlePath?: string;
       audioPath?: string;
     };
@@ -110,6 +112,7 @@ interface JobListItem {
       playbackUrl?: string;
       embedUrl?: string;
       storedPath?: string;
+      mediaCleaned?: boolean;
       subtitlePath?: string;
       audioPath?: string;
     };
@@ -217,6 +220,8 @@ declare global {
 const copy = {
   zh: {
     settings: "设置",
+    storage: "存储管理",
+    cleaned: "音视频已清理",
     language: "界面语言",
     displayMode: "显示模式",
     speechModel: "语音转文字模型",
@@ -324,6 +329,8 @@ const copy = {
   },
   en: {
     settings: "Settings",
+    storage: "Storage management",
+    cleaned: "Media removed",
     language: "Language",
     displayMode: "Appearance",
     speechModel: "Speech model",
@@ -439,7 +446,7 @@ export default function App() {
   const [selectedJobId, setSelectedJobId] = useState(
     () => new URLSearchParams(window.location.search).get("job") ?? ""
   );
-  const [selectedJob, setSelectedJob] = useState<JobRecord | null>(null);
+  const [jobDetail, setSelectedJob] = useState<JobRecord | null>(null);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [query, setQuery] = useState("");
@@ -463,6 +470,7 @@ export default function App() {
   const [playbackTime, setPlaybackTime] = useState(0);
   const [activeDetailTab, setActiveDetailTab] = useState<DetailTab>("转录");
   const [embedSeek, setEmbedSeek] = useState<{ seconds: number; nonce: number } | null>(null);
+  const [storageOpen, setStorageOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [whisperModels, setWhisperModels] = useState<WhisperModel[]>([]);
   const [selectedWhisperModelPath, setSelectedWhisperModelPath] = useState(
@@ -837,6 +845,11 @@ export default function App() {
   }
 
   const selectedListItem = jobs.find((item) => item.id === selectedJobId);
+  // Completed detail requests stop polling. The list still tracks scheduled cleanup.
+  const selectedJob = jobDetail?.result && jobDetail.id === selectedListItem?.id &&
+    selectedListItem.result?.video.mediaCleaned && jobDetail.result.video.storedPath
+    ? { ...jobDetail, result: { ...jobDetail.result, video: selectedListItem.result.video } }
+    : jobDetail;
   const activeJob = selectedJob ?? selectedListItem;
   const summary = selectedJob?.result?.summary;
   const transcript = selectedJob?.result?.transcript ?? [];
@@ -911,7 +924,7 @@ export default function App() {
                 onMouseLeave={scheduleSettingsClose}
               >
                 <button
-                  aria-label="设置"
+                  aria-label={t("settings")}
                   className="icon-action"
                   onClick={() => {
                     cancelSettingsClose();
@@ -970,6 +983,13 @@ export default function App() {
                           {t("dark")}
                         </button>
                       </div>
+                    </div>
+                    <div className="setting-row compact-setting-row">
+                      <span>{t("storage")}</span>
+                      <button className="settings-inline-button" type="button"
+                        onClick={() => { setSettingsOpen(false); setStorageOpen(true); }}>
+                        {language === "zh" ? "管理存储" : "Manage"}
+                      </button>
                     </div>
                     <div className="setting-row compact-setting-row">
                       <span>{t("systemDependencies")}</span>
@@ -1162,6 +1182,9 @@ export default function App() {
             onConfirm={() => void confirmInstallWhisperModel()}
             title={t("installModelTitle")}
           />
+        )}
+        {storageOpen && (
+          <StorageDialog language={language} onClose={() => setStorageOpen(false)} onClean={loadJobs} />
         )}
         {dependencyDialogOpen && (
           <DependencyDialog
@@ -1602,6 +1625,8 @@ function HomeView({
                 <span className="thumbnail">
                   {job.result?.video.storedPath ? (
                     <video muted preload="metadata" src={`/api/jobs/${job.id}/video`} />
+                  ) : job.result?.video.mediaCleaned ? (
+                    <span>TXT</span>
                   ) : job.result?.video.sourceUrl ? (
                     <span>URL</span>
                   ) : (
@@ -1668,6 +1693,7 @@ function HomeView({
                   )}
                   <small>
                     {formatDuration(job.result?.duration ?? 0)}
+                    {job.result?.video.mediaCleaned && ` · ${t("cleaned")}`}
                     {job.status !== "done" ? ` · ${formatStatus(job.status, language)} ${job.progress}%` : ""}
                   </small>
                 </span>
@@ -2104,7 +2130,7 @@ function DetailView({
             />
           ) : (
             <div className="video-placeholder">
-              {job?.status === "done" ? t("noPlayableVideo") : `${statusLabel} ${job?.progress ?? 0}%`}
+              {job?.result?.video.mediaCleaned ? t("cleaned") : job?.status === "done" ? t("noPlayableVideo") : `${statusLabel} ${job?.progress ?? 0}%`}
             </div>
           )}
           <div className="video-meta-panel">

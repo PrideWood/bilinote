@@ -88,7 +88,12 @@ export interface JobRecord {
 }
 
 const jobStorePath = path.resolve(process.env.JOBS_STORE_PATH || "uploads/jobs.json");
+let invalidHistory = false;
 const jobs = loadPersistedJobs();
+
+export function canCheckHistory() {
+  return !invalidHistory && existsSync(jobStorePath);
+}
 
 export function createJob(message = "任务已创建", sourceName?: string): JobRecord {
   const now = new Date().toISOString();
@@ -170,12 +175,16 @@ function loadPersistedJobs(): Map<string, JobRecord> {
     const raw = readFileSync(jobStorePath, "utf8");
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) {
+      invalidHistory = true;
       return new Map();
     }
 
     const records = parsed.filter(isJobRecord);
-    return new Map(records.map((job) => [job.id, job]));
+    const loaded = new Map(records.map((job) => [job.id, job]));
+    invalidHistory = loaded.size !== parsed.length;
+    return loaded;
   } catch {
+    invalidHistory = true;
     return new Map();
   }
 }
